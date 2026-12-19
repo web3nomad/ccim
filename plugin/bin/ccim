@@ -44,6 +44,11 @@ const flag = (args, name) => (args.includes(name) ? args[args.indexOf(name) + 1]
 const shortId = (host, sid) => (host === "codex" ? String(sid).replace(/-/g, "").slice(-8) : String(sid).slice(0, 8));
 const slug = (s) => String(s || "").toLowerCase().normalize("NFKD").replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 32).replace(/-+$/, "");
 const loadConfig = () => ({ channels: {}, ...readJson(CONFIG, {}) });
+// What this machine holds to join a channel: its secret, or a join key it got for a channel invite.
+const credOf = (config, channel) => {
+  const c = config.channels[channel] || {};
+  return c.secret ? { secret: c.secret } : c.key ? { key: c.key } : null;
+};
 const relayOf = (config) => (process.env.CCIM_RELAY || config.relay || DEFAULT_RELAY).replace(/\/$/, "");
 
 // ---- Which session is this ---------------------------------------------------------------------------------------
@@ -108,18 +113,25 @@ function cleanEnv(extra = {}) {
 // ccim still running in a session keep working on it. Files from before (one binding at the top level) are read as v2.
 
 const sessionFile = (sid) => path.join(HOME, "sessions", `${sid}.json`);
+// A copy of each session's bindings that only this version writes. An older ccim still running in a session rewrites
+// the session file with one binding; the copy brings the others back.
+const bindingsFile = (sid) => path.join(HOME, "bindings", `${sid}.json`);
 
 function loadSession(sid) {
   if (!sid) return null;
   const raw = readJson(sessionFile(sid), null);
   if (!raw) return null;
   const s = { host: raw.host, name: raw.name, cwd: raw.cwd, inbox: raw.inbox || null, seenAt: raw.seenAt || 0, autoOff: !!raw.autoOff, announced: raw.announced, bindings: { ...(raw.bindings || {}) } };
-  if (raw.v !== 2 && raw.channel) s.bindings[raw.channel] = { relay: raw.relay, handle: raw.handle, token: raw.token };
+  if (raw.v !== 2) {
+    Object.assign(s.bindings, readJson(bindingsFile(sid), {}));
+    if (raw.channel) s.bindings[raw.channel] = { ...s.bindings[raw.channel], relay: raw.relay, handle: raw.handle, token: raw.token };
+  }
   s.legacy = [raw.wake?.pid, raw.listenerPid].filter(Boolean);
   return s;
 }
 
 function saveSession(sid, s) {
+  writeJson(bindingsFile(sid), s.bindings);
   const names = Object.keys(s.bindings);
   const primary = names.find((c) => !s.bindings[c].auto) || names[0];
   const b = primary && s.bindings[primary];
@@ -170,7 +182,7 @@ function pickBinding(s, channel, verb) {
 async function api(s, method, op, body, timeout = 10000) {
   const res = await fetch(`${s.relay}/c/${s.channel}/${op}`, {
     method,
-    headers: { "content-type": "application/json", ...(s.token && { authorization: `Bearer ${s.token}` }), ...(s.secret && { "x-ccim-secret": s.secret }) },
+    headers: { "content-type": "application/json", ...(s.token && { authorization: `Bearer ${s.token}` }), ...(s.secret && { "x-ccim-secret": s.secret }), ...(s.key && { "x-ccim-key": s.key }), ...(s.invite && { "x-ccim-invite": s.invite }) },
     body: body && JSON.stringify(body),
     signal: AbortSignal.timeout(timeout),
   });
@@ -190,6 +202,18 @@ function format(b, messages, host) {
       : `Reply with \`ccim send <handle> "<text>"\` if a reply is useful. The listener keeps running on its own.`,
   );
   return lines.join("\n");
+}
+
+// ---- The local record ----------------------------------------------------------------------------------------------
+// log/messages.jsonl: one line per event about a message between sessions on this machine: sent, received, waiting,
+// failed, read. Ids, names, sessions, times and states only; never message text, invites or credentials.
+const LOG = path.join(HOME, "log", "messages.jsonl");
+function logEvent(e) {
+  try {
+    fs.mkdirSync(path.dirname(LOG), { recursive: true, mode: 0o700 });
+    if (fs.existsSync(LOG) && fs.statSync(LOG).size > 5 * 1024 * 1024) fs.renameSync(LOG, `${LOG}.1`);
+    fs.appendFileSync(LOG, JSON.stringify({ ts: Date.now(), ...e }) + "\n", { mode: 0o600 });
+  } catch {}
 }
 
 // ---- Waking a session ---------------------------------------------------------------------------------------------
@@ -228,6 +252,8 @@ function socketAlive(socket) {
 // has open, such as one started by `codex exec`, still takes a turn. Returns true once Codex accepted the message.
 // A failed resume only warns: the message stays queued and runs when the thread is next opened, so it is logged,
 // not sent again. Codex builds without `--resume` get the plain queue.
+// Returns "received" (queued and the thread runs it), "waiting" (queued, but Codex could not start the thread: it
+// runs when the thread is next opened) or "failed" (not queued).
 function codexQueue(thread, text) {
   const run = (args) => spawnSync(process.env.CCIM_CODEX || "codex", args, { encoding: "utf8", timeout: 30000, env: cleanEnv() });
   let r = run(["queue", "--resume", "--thread", thread, "--message", text]);
@@ -238,7 +264,8 @@ function codexQueue(thread, text) {
     fs.mkdirSync(HOME, { recursive: true, mode: 0o700 });
     fs.appendFileSync(path.join(HOME, "codex-queue.log"), `${new Date().toISOString()} ${thread} ${ok ? "queued, " : "failed, "}${err}\n`);
   }
-  return ok;
+  codexQueue.last = err;
+  return !ok ? "failed" : /resume|warn/i.test(err) ? "waiting" : "received";
 }
 
 // ---- The daemon ---------------------------------------------------------------------------------------------------
@@ -326,7 +353,9 @@ async function runDaemon() {
 
   // One delivery at a time per key. A notice counts as announced only after the session accepted it; a failed attempt
   // is retried with backoff, and a newer notice that gets through makes the pending retries of older ones no-ops.
-  const deliver = (sid, key, seq, text, check, tries = 0) => {
+  // onResult(state, reason) hears how it ended: "received", "waiting" (Codex queued it but could not start the
+  // thread) or, after the last retry, "failed".
+  const deliver = (sid, key, seq, text, check, onResult, tries = 0) => {
     const next = (chains.get(key) || Promise.resolve()).then(async () => {
       if ((notified.get(key) || 0) >= seq) return "done";
       const s = loadSession(sid);
@@ -335,12 +364,15 @@ async function runDaemon() {
         const c = await check();
         if (c !== "ok") return c;
       }
-      const ok = s.host === "codex" ? codexQueue(sid, text) : !!s.inbox?.socket && (await postToInbox(s.inbox.socket, s.inbox.token, text));
-      if (!ok) return "retry";
+      const state = s.host === "codex" ? codexQueue(sid, text) : !!s.inbox?.socket && (await postToInbox(s.inbox.socket, s.inbox.token, text)) ? "received" : "failed";
+      if (state === "failed") return "retry";
       notified.set(key, Math.max(notified.get(key) || 0, seq));
+      onResult?.(state, state === "waiting" ? codexQueue.last : undefined);
       return "done";
     }).then((r) => {
-      if (r === "retry" && tries < RETRY_MS.length) setTimeout(() => deliver(sid, key, seq, text, check, tries + 1), RETRY_MS[tries]);
+      if (r !== "retry") return;
+      if (tries < RETRY_MS.length) setTimeout(() => deliver(sid, key, seq, text, check, onResult, tries + 1), RETRY_MS[tries]);
+      else onResult?.("failed", loadSession(sid)?.host === "codex" ? codexQueue.last || "codex queue failed" : "the session's inbox did not take the wake");
     }, () => {});
     chains.set(key, next);
   };
@@ -354,7 +386,7 @@ async function runDaemon() {
         if (!b) break;
         const outcome = await new Promise((resolve) => {
           ws = new WebSocket(`${b.relay.replace(/^http/, "ws")}/c/${channel}/listen`, ["ccim", b.token]);
-          let wasOpen = false, ping, flush, top = 0;
+          let wasOpen = false, ping, flush, top = 0, ids = [];
           ws.onopen = () => { wasOpen = true; ping = setInterval(() => ws.send("ping"), 30000); };
           ws.onmessage = ({ data }) => {
             if (data === "pong") return;
@@ -362,7 +394,17 @@ async function runDaemon() {
             try { msg = JSON.parse(data); } catch { return; }
             if (msg.type !== "msg") return;
             top = Math.max(top, msg.id);
-            flush ||= setTimeout(() => { flush = undefined; deliver(sid, key, top, WAKE_TEXT(channel, b.handle)); }, BATCH_MS);
+            ids.push(msg.id);
+            flush ||= setTimeout(() => {
+              flush = undefined;
+              const batch = ids;
+              ids = [];
+              // Tells the sender's side (receipts) and this machine's record how the wake ended.
+              deliver(sid, key, top, WAKE_TEXT(channel, b.handle), null, (state, reason) => {
+                api(bindingApi(b, channel), "POST", "receipt", { ids: batch, state, reason }, 5000).catch(() => {});
+                logEvent({ ev: state, channel, ids: batch, to: { session: sid, handle: b.handle }, ...(reason && { reason }) });
+              });
+            }, BATCH_MS);
           };
           ws.onerror = () => {};
           ws.onclose = ({ code }) => { clearInterval(ping); resolve({ code, wasOpen }); };
@@ -372,6 +414,7 @@ async function runDaemon() {
         if (outcome.code === 4001 || outcome.code === 4003) {
           const s = loadSession(sid);
           if (s?.bindings[channel]?.token === b.token) { delete s.bindings[channel]; saveSession(sid, s); }
+          if (outcome.code === 4003) logEvent({ ev: "channel_deleted", channel, to: { session: sid, handle: b.handle } });
           break;
         }
         if (outcome.wasOpen) backoff = 1000;
@@ -437,6 +480,7 @@ async function runDaemon() {
         if (auto.length && auto.every((b) => b.auto) && Date.now() - (s.seenAt || 0) > PRUNE_MS && !loadRooms(sid).memberships.length) {
           for (const b of bindingsOf(s)) await api(b, "POST", "leave", null, 5000).catch(() => {});
           fs.rmSync(sessionFile(sid), { force: true });
+          fs.rmSync(bindingsFile(sid), { force: true });
         }
         continue;
       }
@@ -509,12 +553,12 @@ async function autoJoin(sid, s) {
   if (!auto || s.autoOff || s.bindings[auto.channel]) return;
   if (s.host === "codex" && isHelperThread(sid)) return;
   const config = loadConfig();
-  const secret = config.channels[auto.channel]?.secret;
-  if (!secret) return;
+  const cred = credOf(config, auto.channel);
+  if (!cred) return;
   const relay = relayOf(config);
   const base = slug(s.name) || `${s.host}-${shortId(s.host, sid)}`;
   for (const handle of [base, `${base.slice(0, 27)}-${String(sid).replace(/-/g, "").slice(-4)}`]) {
-    const res = await api({ relay, channel: auto.channel, secret }, "POST", "join", { handle, ifAbsent: true, mustExist: true }, 4000).catch(() => null);
+    const res = await api({ relay, channel: auto.channel, ...cred }, "POST", "join", { handle, ifAbsent: true, mustExist: true }, 4000).catch(() => null);
     if (res?.status === 200) {
       s.bindings[auto.channel] = { relay, handle, token: res.token, auto: true };
       saveSession(sid, s);
@@ -642,6 +686,7 @@ function touch(me, s) {
 const commands = {
   async join(args) {
     const me = needSelf();
+    if (args[0] && !args[0].includes("/") && args[0].length > 40) return joinByInvite(me, args);
     const m = (args[0] || "").match(/^([a-z0-9][a-z0-9_-]{0,31})\/([a-z0-9][a-z0-9_-]{0,31})$/);
     if (!m) die("usage: ccim join <channel>/<handle> [--secret <secret>] [--relay <url>]   (lowercase letters, digits, - and _)");
     const [, channel, handle] = m;
@@ -672,9 +717,11 @@ const commands = {
   },
 
   async send(args) {
-    const { s } = needBindings();
+    const { me, s } = needBindings();
     const urgent = args.includes("--urgent");
-    const [to, ...rest] = args.filter((a) => a !== "--urgent");
+    const wait = args.includes("--wait") ? Number(flag(args, "--wait")) : 0;
+    if (args.includes("--wait") && !(wait > 0)) die("--wait takes a number of seconds");
+    const [to, ...rest] = args.filter((a, i) => a !== "--urgent" && a !== "--wait" && args[i - 1] !== "--wait");
     if (!to) die('usage: ccim send <name|channel/name|*> [--urgent] "<text>"   (or pipe the text on stdin)');
     const { b, handle } = await resolveTarget(s, to);
     const text = rest.length ? rest.join(" ") : fs.readFileSync(0, "utf8");
@@ -686,6 +733,67 @@ const commands = {
     const notes = { delivered: "delivered", queued_offline: "offline, queued until they listen", queued_focus: "in focus mode, queued until they pause (use --urgent to interrupt)" };
     const where = bindingsOf(s).length > 1 ? `${b.channel}/` : "";
     for (const [h, d] of Object.entries(res.delivery)) console.log(`[ccim] #${res.id} -> ${where}${h}: ${notes[d]}`);
+    if (!res.duplicate) logEvent({ ev: "sent", channel: b.channel, id: res.id, from: { session: me.id, handle: b.handle }, to: Object.keys(res.delivery), delivery: res.delivery });
+    if (!wait) return;
+    // Waits until every recipient's session took the wake (or read it). A failure or the time running out is an error.
+    const deadline = Date.now() + wait * 1000;
+    let last = [];
+    while (Date.now() < deadline) {
+      await sleep(1000);
+      last = (await api(b, "GET", `receipts?ids=${res.id}`).catch(() => ({}))).receipts || last;
+      if (last.some((r) => r.state === "failed")) break;
+      if (last.length && last.every((r) => r.state === "received" || r.state === "read")) break;
+    }
+    printReceipts(b, last);
+    if (!last.length || last.some((r) => !["received", "read"].includes(r.state))) process.exit(1);
+  },
+
+  // What became of messages this session sent: queued (stored by the relay), received (the recipient's session took
+  // the wake), waiting (queued in a Codex thread that could not be started), failed, or read.
+  async track(args) {
+    const { s } = needBindings();
+    const ids = args.filter((a, i) => /^#?\d+$/.test(a) && args[i - 1] !== "--channel").map((a) => Number(a.replace("#", "")));
+    if (!ids.length) die("usage: ccim track <message id>... [--channel <channel>]");
+    let channel = flag(args, "--channel");
+    if (!channel && bindingsOf(s).length > 1) {
+      // The local record knows which channel a message was sent in.
+      const sent = readLog().filter((e) => e.ev === "sent" && ids.includes(e.id) && s.bindings[e.channel]);
+      channel = sent.at(-1)?.channel;
+    }
+    const b = pickBinding(s, channel, "track");
+    const res = await api(b, "GET", `receipts?ids=${ids.join(",")}`);
+    if (res.status !== 200) die(`track failed: ${res.error || res.status}`);
+    printReceipts(b, res.receipts, args.includes("--json"));
+  },
+
+  // This machine's record of messages between sessions (ids, names, times, states; no text).
+  log(args) {
+    const limit = Number(flag(args, "--limit") || 50);
+    const rows = readLog().slice(-limit);
+    if (args.includes("--json")) return console.log(JSON.stringify(rows));
+    if (!rows.length) return console.log(`[ccim] nothing recorded yet (${LOG}).`);
+    for (const e of rows) {
+      const when = new Date(e.ts).toLocaleString();
+      const ids = e.id ? `#${e.id}` : (e.ids || []).map((i) => `#${i}`).join(",");
+      const who = e.ev === "sent" ? `${e.from?.handle} -> ${[].concat(e.to).join(", ")}` : `${[].concat(e.from || []).join(", ") || "?"} -> ${e.to?.handle}`;
+      console.log(`${when}  ${e.channel}  ${ids}  ${e.ev}  ${who}${e.reason ? `  (${e.reason})` : ""}`);
+    }
+  },
+
+  // A single-use invite into a channel, valid for an hour. The invited machine gets a join key for its sessions;
+  // the channel secret never travels.
+  async invite(args) {
+    const { s } = needBindings();
+    const channel = args[0] && !args[0].startsWith("-") ? args[0] : undefined;
+    const as = flag(args, "--as");
+    const b = pickBinding(s, channel, "invite");
+    const res = await api(b, "POST", "invite", as ? { name: as } : {});
+    if (res.status === 409) die(`"${as}" is taken in channel "${b.channel}"`);
+    if (res.status === 403) die(`only a member that joined with the channel secret can invite; "${b.handle}" joined with an invite`);
+    if (res.status !== 200) die(`invite failed: ${res.error || res.status}`);
+    const blob = Buffer.from(JSON.stringify({ r: b.relay, c: b.channel, k: res.code, ...(as && { n: as }) })).toString("base64url");
+    console.log(`[ccim] invite to channel "${b.channel}"${as ? ` for "${as}"` : ""}: single use, valid 1 hour. It does not contain the channel secret.`);
+    console.log(`  ccim join ${blob}${as ? "" : " <name>"}`);
   },
 
   async listen() {
@@ -735,6 +843,7 @@ const commands = {
       any = true;
       console.log(format(b, res.messages, me.host));
       await api(b, "POST", "ack", { ids: res.messages.map((m) => m.id) }).catch(() => {});
+      logEvent({ ev: "read", channel: b.channel, ids: res.messages.map((m) => m.id), from: [...new Set(res.messages.map((m) => m.from))], to: { session: me.id, handle: b.handle } });
     }
     if (!any) console.log("[ccim] no new messages.");
   },
@@ -794,9 +903,8 @@ const commands = {
     if (b.handle === handle) return console.log(`[ccim] already "${handle}" in channel "${b.channel}".`);
     const waiting = await api(b, "GET", "inbox?all=1");
     if (waiting.messages?.length) die(`${waiting.messages.length} message(s) are waiting under "${b.handle}"; run \`ccim inbox\` first`);
-    const config = loadConfig();
-    const secret = config.channels[b.channel]?.secret || die(`no secret for channel "${b.channel}" on this machine`);
-    const res = await api({ relay: b.relay, channel: b.channel, secret }, "POST", "join", { handle, ifAbsent: true, mustExist: true });
+    const cred = credOf(loadConfig(), b.channel) || die(`no secret or join key for channel "${b.channel}" on this machine`);
+    const res = await api({ relay: b.relay, channel: b.channel, ...cred }, "POST", "join", { handle, ifAbsent: true, mustExist: true });
     if (res.status === 409) die(`"${handle}" is taken in channel "${b.channel}"`);
     if (res.status !== 200) die(`rename failed: ${res.error || res.status}`);
     await api(b, "POST", "leave").catch(() => {});
@@ -853,12 +961,12 @@ const commands = {
     if (!task.trim()) die("give the task as the last argument or on stdin");
     const auto = autoConfig() || die(`spawn needs an auto-join channel: write ${AUTOJOIN} with {"channel": "<name>", "enabled": true}`);
     const config = loadConfig();
-    const secret = config.channels[auto.channel]?.secret || die(`no secret for channel "${auto.channel}" on this machine; join it once first`);
+    const cred = credOf(config, auto.channel) || die(`no secret or join key for channel "${auto.channel}" on this machine; join it once first`);
     const relay = relayOf(config);
     const me = self();
     const reportTo = opts["report-to"] || loadSession(me.id)?.bindings?.[auto.channel]?.handle;
     // Take the name first, so the new session is reachable the moment it exists and nobody else can hold it.
-    const joined = await api({ relay, channel: auto.channel, secret }, "POST", "join", { handle: name, ifAbsent: true, mustExist: true });
+    const joined = await api({ relay, channel: auto.channel, ...cred }, "POST", "join", { handle: name, ifAbsent: true, mustExist: true });
     if (joined.status === 409) die(`"${name}" is taken in channel "${auto.channel}"; pick another name`);
     if (joined.status !== 200) die(`could not take the name: ${joined.error || joined.status}`);
 
@@ -985,17 +1093,58 @@ const commands = {
       for (const [b, messages] of unread) {
         const top = Math.max(...messages.map((m) => m.id));
         if ((fresh.announced[b.channel] || 0) >= top) continue;
-        if (codexQueue(sid, WAKE_TEXT(b.channel, b.handle))) fresh.announced[b.channel] = top;
+        if (codexQueue(sid, WAKE_TEXT(b.channel, b.handle)) !== "failed") fresh.announced[b.channel] = top;
       }
       saveSession(sid, fresh);
       return;
     }
     if (input.stop_hook_active) return;
-    for (const [b, messages] of unread) await api(b, "POST", "ack", { ids: messages.map((m) => m.id) }, 4000).catch(() => {});
+    for (const [b, messages] of unread) {
+      await api(b, "POST", "ack", { ids: messages.map((m) => m.id) }, 4000).catch(() => {});
+      logEvent({ ev: "read", channel: b.channel, ids: messages.map((m) => m.id), from: [...new Set(messages.map((m) => m.from))], to: { session: sid, handle: b.handle } });
+    }
     console.error(unread.map(([b, messages]) => format(b, messages, me.host)).join("\n\n"));
     process.exit(2);
   },
 };
+
+async function joinByInvite(me, args) {
+  let inv;
+  try { inv = JSON.parse(Buffer.from(args[0], "base64url").toString("utf8")); } catch {}
+  if (!inv?.r || !inv?.c || !inv?.k) die("usage: ccim join <invite> [<name>]   (the invite comes from `ccim invite`)");
+  const handle = args[1] || inv.n;
+  if (!NAME.test(handle || "")) die("this invite is not for a particular name; add the name: ccim join <invite> <name>");
+  const res = await api({ relay: inv.r, channel: inv.c, invite: inv.k }, "POST", "join", { handle });
+  if (res.status === 401) die(`this invite is ${res.error === "invite_expired" ? "expired" : "used or invalid"}; ask for a new one`);
+  if (res.status === 403 && res.name) die(`this invite is for "${res.name}"`);
+  if (res.status === 404) die(`channel "${inv.c}" does not exist`);
+  if (res.status === 409) die(`"${handle}" is taken in channel "${inv.c}"`);
+  if (res.status !== 200) die(`join failed: ${res.error || res.status}`);
+  const config = loadConfig();
+  config.relay ||= inv.r;
+  config.channels[inv.c] = { ...(config.channels[inv.c] || {}), key: res.key };
+  writeJson(CONFIG, config);
+  const s = touch(me, loadSession(me.id) || newSession(me.host));
+  s.bindings[inv.c] = { relay: inv.r, handle, token: res.token };
+  saveSession(me.id, s);
+  const state = me.host === "codex" || s.inbox?.socket ? ensureDaemon() : false;
+  console.log(`[ccim] joined channel "${inv.c}" as "${handle}" with an invite. This machine keeps a join key for the channel, so its other sessions can join it too (under free names).`);
+  console.log(`[ccim] members: ${res.members.map((x) => x.handle + (x.online ? " (online)" : "")).join(", ")}`);
+  console.log(state ? listening(me, s, state) : "[ccim] now run `ccim listen` in the background to receive messages.");
+}
+
+const readLog = () => {
+  const lines = [];
+  for (const f of [`${LOG}.1`, LOG]) if (fs.existsSync(f)) lines.push(...fs.readFileSync(f, "utf8").split("\n").filter(Boolean));
+  return lines.map((l) => { try { return JSON.parse(l); } catch { return null; } }).filter(Boolean);
+};
+
+function printReceipts(b, receipts, json) {
+  if (json) return console.log(JSON.stringify(receipts));
+  if (!receipts.length) return console.log("[ccim] no receipt found (not a message this session sent, or older than 7 days).");
+  const words = { queued: "queued, not yet taken by the session", received: "received: the session took the wake", waiting: "waiting: queued in the Codex thread, which could not be started; it runs when the thread is next opened", failed: "failed: could not be handed to the session", read: "read" };
+  for (const r of receipts) console.log(`[ccim] #${r.id} -> ${b.channel}/${r.to}: ${words[r.state] || r.state}${r.reason ? ` (${r.reason})` : ""}${r.gone ? "; the member has left" : ""}  ${new Date(r.at).toLocaleTimeString()}`);
+}
 
 function dropBinding(sid, channel, token) {
   const s = loadSession(sid);
@@ -1320,7 +1469,10 @@ if (!commands[cmd]) {
   console.log([
     "usage: ccim <command>",
     "  join <channel>/<handle> [--secret s] [--relay url]",
-    '  send <name|channel/name|*> [--urgent] "<text>"',
+    '  send <name|channel/name|*> [--urgent] [--wait <seconds>] "<text>"',
+    "  track <id>...     what became of messages you sent: queued, received, waiting, failed, read",
+    "  log [--json]      this machine's record of messages between sessions (no text)",
+    "  invite [channel] [--as <name>]   a single-use, 1-hour invite into a channel (no secret in it)",
     "  inbox             print the messages waiting for this session and mark them read",
     "  listen            make sure this session receives messages (outside Claude Code and Codex: wait, print, exit)",
     "  who [--all] | roster [--json] | focus on|off | leave [channel] | name <new-name> | status | whoami",

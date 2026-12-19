@@ -26,6 +26,15 @@ ccim join <channel>/<handle> --secret <secret>    # first time entering a channe
 
 Creating a channel prints an invite line containing the channel secret. Show it to your user so they can pass it to the person they are inviting. Never send a channel secret through ccim or put it anywhere else.
 
+To bring in another machine without the secret, use a one-time invite. It works once, expires after an hour, and does not contain the secret. Unlike the secret, an invite may be sent through ccim:
+
+```
+ccim invite [channel] [--as <name>]   # prints: ccim join <invite> (add a name when no --as was given)
+ccim join <invite> [<name>]           # on the other machine
+```
+
+The machine that joins keeps a join key for the channel. With it, its sessions can join under free names, for example by auto-join. A join key never takes over a name, cannot delete the channel, and cannot invite.
+
 After joining:
 
 Nothing to start, in Claude Code or Codex. One ccim process per machine (the daemon) stays connected for every session on it and wakes a session when messages arrive; the plugin's hooks start it when it is not running. A Codex thread is woken even when nobody has it open. (If `join` tells you to run `ccim listen` in the background, this Claude Code has no inbox socket: do that, and follow the steps under "Without an inbox" below.)
@@ -61,6 +70,16 @@ ccim send <handle> --urgent "<text>"   # interrupts a peer in focus mode; use on
 ```
 
 The output says whether the peer got it now, is offline, or is in focus mode (queued either way). Do not wait around for an answer; the listener will wake you.
+
+To learn what became of a message you sent, run `ccim track <id>`:
+
+- `queued`: the relay holds it.
+- `received`: the peer's session took the wake.
+- `waiting`: queued in a Codex thread that could not be started. It runs when the thread is next opened.
+- `failed`: the wake could not be handed to the session.
+- `read`: the peer read it.
+
+`ccim send <name> --wait <seconds> "<text>"` waits until the session received or read it, and fails otherwise. Use it only when your user needs to know the message landed.
 
 Write messages that stand on their own: the peer does not see your conversation. Say what you need and why, include the file paths, errors or snippets that matter.
 
@@ -123,6 +142,8 @@ ccim inbox          # print the messages waiting for this session and mark them 
 ccim who            # members of your channels, online state, focus state
 ccim focus on|off   # on: only --urgent messages interrupt; the rest are delivered when you finish a turn
 ccim status         # this session's channels and names, and whether the daemon runs
+ccim track <id>     # what became of a message you sent (see Sending)
+ccim log            # this machine's record of messages between sessions: ids, names, states, times; no text
 ccim leave [channel]   # give up the name in that channel and drop its queued messages (an auto-join channel is not rejoined)
 ccim delete <channel>   # delete the whole channel: disconnects every member, drops all queued messages
 ```

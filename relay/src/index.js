@@ -13,6 +13,11 @@ const MAX_STREAK = 256;
 // A send carrying a clientId is answered from this record when retried within the window, instead of being delivered twice.
 const CLIENT_ID = /^[A-Za-z0-9_-]{8,64}$/;
 const DEDUP_MS = 24 * 60 * 60 * 1000;
+// What happened to each message, per recipient, for its sender to look up. Kept this long.
+const RECEIPT_MS = 7 * 24 * 60 * 60 * 1000;
+const RECEIPT_STATES = ["received", "waiting", "failed"];
+// A channel invite is single use and expires after this long.
+const INVITE_MS = 60 * 60 * 1000;
 
 // Close codes the CLI understands.
 const TAKEN_OVER = 4001; // another session joined with this handle
@@ -37,6 +42,11 @@ export default {
 //   seq, streak   -> counters
 //   lastAt        -> time of the last join or send
 //   m:<handle>    -> { tokenHash, focus }
+//   rc:<id>:<to>  -> { from, to, ts, state, at, reason }   receipt: queued, received, waiting, failed or read
+//   rct:<ts>:<id>:<to> -> 1                               receipts by time, for expiry
+//   cinv:<hash>   -> { name, by, expires }                 a channel invite, single use
+//   key:<hash>    -> { name, by, createdAt }               a join key a machine got for an invite: joins under a
+//                                                          free name, never takes one over, cannot delete the channel
 //   tok:<hash>    -> handle
 //   q:<handle>:<id> -> message waiting for that handle
 //   cid:<handle>:<clientId>, cidt:<ts>:<handle>:<clientId> -> result of a send, for retries
@@ -61,6 +71,7 @@ export class Channel extends DurableObject {
 
     if (op === "listen") return this.listen(req, handle);
     if (op === "who" && req.method === "GET") return json(200, { you: handle, members: await this.members() });
+    if (op === "receipts" && req.method === "GET") return this.receipts(handle, new URL(req.url).searchParams.get("ids"));
     if (op === "inbox" && req.method === "GET") {
       const all = new URL(req.url).searchParams.get("all") === "1";
       return json(200, { messages: await this.pending(handle, all) });
@@ -69,6 +80,8 @@ export class Channel extends DurableObject {
     const body = await req.json().catch(() => ({}));
     if (op === "send") return this.send(handle, body);
     if (op === "ack") return json(200, { ok: await this.ack(handle, body.ids) });
+    if (op === "receipt") return this.receipt(handle, body);
+    if (op === "invite") return this.invite(handle, body);
     if (op === "human") return json(200, { ok: (await this.ctx.storage.put("streak", 0), true) });
     if (op === "focus") return this.focus(handle, !!body.on);
     if (op === "leave") return this.leave(handle);
@@ -80,10 +93,38 @@ export class Channel extends DurableObject {
     // The CLI sends neither, so it keeps the newest-join-wins behaviour.
     const { handle, ifAbsent, mustExist } = await req.json().catch(() => ({}));
     const secret = req.headers.get("x-ccim-secret") || "";
+    const inviteCode = req.headers.get("x-ccim-invite") || "";
+    const keyGiven = req.headers.get("x-ccim-key") || "";
     if (!NAME.test(handle || "")) return json(400, { error: "bad_handle" });
 
     let channel = await this.ctx.storage.get("channel");
     const created = !channel;
+    // An invite or a join key instead of the secret: only into an existing channel, only under a free name.
+    if (inviteCode || keyGiven) {
+      if (!channel) return json(404, { error: "no_such_channel" });
+      let invite, inviteKey;
+      if (inviteCode) {
+        inviteKey = `cinv:${await sha256(inviteCode)}`;
+        invite = await this.ctx.storage.get(inviteKey);
+        if (!invite) return json(401, { error: "invite_invalid" });
+        if (invite.expires < Date.now()) { await this.ctx.storage.delete(inviteKey); return json(401, { error: "invite_expired" }); }
+        if (invite.name && invite.name !== handle) return json(403, { error: "invite_is_for_another_name", name: invite.name });
+      } else if (!(await this.ctx.storage.get(`key:${await sha256(keyGiven)}`))) {
+        return json(403, { error: "wrong_key" });
+      }
+      if (await this.ctx.storage.get(`m:${handle}`)) return json(409, { error: "handle_taken" });
+      let key;
+      const writes = {};
+      if (invite) {
+        await this.ctx.storage.delete(inviteKey);
+        key = hex(crypto.getRandomValues(new Uint8Array(32)));
+        writes[`key:${await sha256(key)}`] = { name: handle, by: invite.by, createdAt: Date.now() };
+      }
+      const token = hex(crypto.getRandomValues(new Uint8Array(32)));
+      const tokenHash = await sha256(token);
+      await this.ctx.storage.put({ ...writes, [`m:${handle}`]: { tokenHash, focus: false, viaKey: true }, [`tok:${tokenHash}`]: handle, lastAt: Date.now() });
+      return json(200, { token, created: false, members: await this.members(), ...(key && { key }) });
+    }
     if (!channel) {
       if (mustExist) return json(404, { error: "no_such_channel" });
       if (secret.length < 16) return json(400, { error: "secret_too_short" });
@@ -208,6 +249,13 @@ export class Channel extends DurableObject {
       if (member.focus && !msg.urgent) delivery[t] = "queued_focus";
       else delivery[t] = this.push(t, msg) ? "delivered" : "queued_offline";
     }
+    await this.sweepReceipts(msg.ts);
+    const receipts = {};
+    for (const t of targets) {
+      receipts[`rc:${pad(id)}:${t}`] = { from, to: t, ts: msg.ts, state: "queued", at: msg.ts };
+      receipts[`rct:${tsKey(msg.ts)}:${pad(id)}:${t}`] = 1;
+    }
+    await this.putMany(receipts);
     if (dedup) {
       const now = Date.now();
       await this.sweepClientIds(now);
@@ -268,8 +316,74 @@ export class Channel extends DurableObject {
 
   async ack(handle, ids) {
     if (!Array.isArray(ids) || !ids.length) return false;
-    await this.ctx.storage.delete(ids.slice(0, MAX_QUEUE).map((id) => `q:${handle}:${pad(id)}`));
+    ids = ids.slice(0, MAX_QUEUE);
+    await this.ctx.storage.delete(ids.map((id) => `q:${handle}:${pad(id)}`));
+    await this.mark(handle, ids, "read");
     return true;
+  }
+
+  // Moves receipts of messages to this handle forward. Read is final; the other states replace each other.
+  async mark(handle, ids, state, reason) {
+    const keys = ids.filter((id) => Number.isInteger(id) && id > 0).map((id) => `rc:${pad(id)}:${handle}`);
+    if (!keys.length) return;
+    const now = Date.now();
+    const writes = {};
+    for (const [key, r] of await this.ctx.storage.get(keys)) {
+      if (r.state === "read") continue;
+      writes[key] = { ...r, state, at: now, ...(reason ? { reason: String(reason).slice(0, 200) } : {}) };
+    }
+    await this.putMany(writes);
+  }
+
+  // The receiver's machine reports what became of a wake: the session took it (received), it is queued in the
+  // session but the session is not running (waiting), or it could not be handed over (failed).
+  async receipt(handle, { ids, state, reason }) {
+    if (!Array.isArray(ids) || !ids.length || !RECEIPT_STATES.includes(state)) return json(400, { error: "bad_receipt" });
+    await this.mark(handle, ids.slice(0, MAX_QUEUE), state, reason);
+    return json(200, { ok: true });
+  }
+
+  // Receipts of messages this handle sent. Never anyone else's, and no message text.
+  async receipts(handle, idsParam) {
+    const ids = String(idsParam || "").split(",").map(Number).filter((id) => Number.isInteger(id) && id > 0).slice(0, 100);
+    const out = [];
+    for (const id of ids) {
+      for (const [, r] of await this.ctx.storage.list({ prefix: `rc:${pad(id)}:` })) {
+        if (r.from !== handle) continue;
+        const gone = !(await this.ctx.storage.get(`m:${r.to}`));
+        out.push({ id, to: r.to, state: r.state, ts: r.ts, at: r.at, ...(r.reason && { reason: r.reason }), ...(gone && { gone: true }) });
+      }
+    }
+    return json(200, { receipts: out });
+  }
+
+  // A single-use invite into this channel, valid for an hour, optionally only for one name. Redeeming it gives the
+  // joining machine a join key, so its sessions can join (under free names) without ever seeing the secret.
+  async invite(handle, { name }) {
+    if ((await this.ctx.storage.get(`m:${handle}`))?.viaKey) return json(403, { error: "invited_members_cannot_invite" });
+    if (name !== undefined && !NAME.test(name)) return json(400, { error: "bad_handle" });
+    const now = Date.now();
+    const stale = [...(await this.ctx.storage.list({ prefix: "cinv:", limit: 100 }))].filter(([, v]) => v.expires < now).map(([k]) => k);
+    if (stale.length) await this.ctx.storage.delete(stale);
+    if (name && (await this.ctx.storage.get(`m:${name}`))) return json(409, { error: "handle_taken" });
+    const code = hex(crypto.getRandomValues(new Uint8Array(24)));
+    const expires = Date.now() + INVITE_MS;
+    await this.ctx.storage.put(`cinv:${await sha256(code)}`, { name: name || null, by: handle, expires });
+    return json(200, { code, expires });
+  }
+
+  // Drops receipts older than RECEIPT_MS, a few at a time, as sends happen.
+  async sweepReceipts(now) {
+    const expired = await this.ctx.storage.list({ prefix: "rct:", end: `rct:${tsKey(now - RECEIPT_MS)}`, limit: 64 });
+    if (!expired.size) return;
+    const keys = [...expired.keys()];
+    await this.ctx.storage.delete([...keys, ...keys.map((k) => { const [, , id, to] = k.split(":"); return `rc:${id}:${to}`; })]);
+  }
+
+  // storage.put takes at most 128 keys at a time.
+  async putMany(writes) {
+    const entries = Object.entries(writes);
+    for (let i = 0; i < entries.length; i += 100) await this.ctx.storage.put(Object.fromEntries(entries.slice(i, i + 100)));
   }
 
   async members() {

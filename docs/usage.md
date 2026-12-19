@@ -121,8 +121,8 @@ ChatGPT 不跑 CLI，而是连 `https://ccim.web3nomad.com/mcp`，以一个固�
 
 在 `~/.ccim/autojoin.json` 写 `{"channel": "频道名", "enabled": true}`（频道要先在本机 join 过一次，secret 存在本机）。之后这台电脑上每个会话启动时自己加入这个频道：
 
-- 名字：Claude 后台会话用它的名字；没名字的用 `claude-<编号前 8 位>`、`codex-<编号前 8 位>`。名字被别的会话占着就加后缀，不顶掉别人。
-- Codex 的子代理（review 之类）不加入。
+- 名字：Claude 后台会话用它的名字；没名字的用 `claude-<编号前 8 位>`、`codex-<编号后 8 位>`。名字被别的会话占着就加后缀，不顶掉别人。
+- Codex 的子代理、`codex exec` 一次性任务、Claude 会话叫来做 review 的 Codex 不加入。
 - `ccim leave 频道` 退出后不再自动加入；把 `enabled` 改成 `false` 就全关。
 - 只靠自动加入、14 天没出现的会话会自己退出。
 
@@ -133,6 +133,8 @@ ccim name <新名字>                              # 改自己的名字（先读
 ccim spawn codex <名字> --cwd <目录> "<任务>"    # 起一个 Codex 会话，一开始就有这个名字
 ```
 
+**另一台电脑接入，不传 secret：** 在已加入的电脑上跑 `ccim invite 频道 --as <名字>`，打出一条 `ccim join <邀请>`。邀请只能用一次，一小时后作废，里面没有 secret，可以经 ccim 私发。对方跑这条命令就加入了，那台电脑还会存下一把加入钥匙，它的会话可以用这把钥匙自动加入（只能用空着的名字）。加入钥匙不能顶掉别人的名字，不能删频道，也不能再发邀请。
+
 `spawn` 先占名字，再用 `codex exec` 跑任务；任务后面自动加一段说明：它叫什么、做完向谁回报、别的会话的话怎么算（`~/.ccim/config.json` 的 `managers` 列出的名字代表用户）。跑完以后用 `codex resume <线程编号>` 能接着说。
 
 ## 常用命令
@@ -140,6 +142,10 @@ ccim spawn codex <名字> --cwd <目录> "<任务>"    # 起一个 Codex 会话�
 ```
 ccim join 频道/handle [--secret …] [--relay …]
 ccim send <名字> "<内容>"          # '*' 发给频道里其他所有人；--urgent 打断专注模式
+ccim send <名字> --wait 30 "<内容>"  # 等对方会话收到或读了再返回，没收到就报错
+ccim track <消息编号>               # 自己发的消息到了哪一步：queued 中继存着 / received 会话收到了唤醒 / waiting Codex 线程没能启动，排着队 / failed 交不到会话 / read 已读
+ccim log                           # 本机会话之间的消息记录：编号、名字、状态、时间，不存正文（~/.ccim/log/messages.jsonl，权限 600）
+ccim invite [频道] [--as 名字]      # 一次性邀请，一小时有效，不含 secret
 ccim inbox                         # 打印所有频道的未读消息并标记已读
 ccim listen                        # Claude Code 和 Codex 里不用跑；其他地方收一批就退出
 ccim who                           # 各频道成员、在线、专注状态
