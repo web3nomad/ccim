@@ -1,6 +1,7 @@
 import { DurableObject } from "cloudflare:workers";
 import { handleMcp } from "./mcp.js";
 import { handleOAuth } from "./oauth.js";
+import { isRoomOp, handleRoom, trimAllRooms } from "./rooms.js";
 export { Auth } from "./oauth.js";
 
 const NAME = /^[a-z0-9][a-z0-9_-]{0,31}$/;
@@ -24,7 +25,7 @@ export default {
     if (path === "/mcp") return handleMcp(req, env);
     if (path.startsWith("/.well-known/oauth-") || path.startsWith("/oauth/")) return handleOAuth(req, env);
     if (path === "/admin/channels") return adminChannels(req, env);
-    const m = new URL(req.url).pathname.match(/^\/c\/([^/]+)\/([a-z]+)$/);
+    const m = new URL(req.url).pathname.match(/^\/c\/([^/]+)\/([a-z-]+)$/);
     if (!m) return json(404, { error: "not_found" });
     if (!NAME.test(m[1])) return json(400, { error: "bad_channel_name" });
     return env.CHANNEL.get(env.CHANNEL.idFromName(m[1])).fetch(req);
@@ -39,6 +40,7 @@ export default {
 //   tok:<hash>    -> handle
 //   q:<handle>:<id> -> message waiting for that handle
 //   cid:<handle>:<clientId>, cidt:<ts>:<handle>:<clientId> -> result of a send, for retries
+//   room:*, rm:*, rtok:*, rinv:*, rlog:*, rwake:* -> rooms, see rooms.js
 // Listeners are hibernating WebSockets tagged with their handle, so an idle channel costs nothing.
 export class Channel extends DurableObject {
   constructor(ctx, env) {
@@ -52,6 +54,7 @@ export class Channel extends DurableObject {
     if (op === "join" && req.method === "POST") return this.join(req);
     if (op === "delete" && req.method === "POST") return this.remove(req);
     if (op === "verify" && req.method === "POST") return this.verify(req);
+    if (isRoomOp(op)) return handleRoom(this, op, req);
 
     const handle = await this.auth(req);
     if (!handle) return json(401, { error: "unauthorized" });
@@ -287,7 +290,13 @@ export class Channel extends DurableObject {
   async webSocketMessage(ws, data) {
     let msg;
     try { msg = JSON.parse(data); } catch { return; }
-    if (msg.type === "ack") await this.ack(this.ctx.getTags(ws)[0], msg.ids);
+    const [t] = this.ctx.getTags(ws);
+    // Room listeners only receive notices; acks come from channel listeners.
+    if (msg.type === "ack" && !t.startsWith("r:")) await this.ack(t, msg.ids);
+  }
+
+  async alarm() {
+    await trimAllRooms(this);
   }
 
   webSocketClose(ws, code) {

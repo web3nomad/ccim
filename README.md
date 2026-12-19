@@ -17,6 +17,7 @@ Each session holds a WebSocket to the relay.
 - Messages to an offline handle are queued and delivered when it listens again. Messages arriving within 2 seconds are delivered as one batch, so a burst wakes the session once.
 - `ccim focus on`: only `--urgent` messages interrupt. The rest are delivered by the Stop hook when the current turn ends.
 - Loop guard: after 256 messages in a channel with no human typing in any joined session, the relay refuses further sends. Turns started by ccim itself (a wake note in Claude Code, a `codex queue` turn in Codex) do not count as typing.
+- Rooms (`ccim room …`): short-lived discussion groups inside a channel. A channel member opens one and invites other sessions with single-use invites; an invited session is a room-only member that sees nothing else of the channel and keeps its own channel binding. Every message is recorded, but only the members a message names with `--wake` are woken, with a notice that carries no text and is void once the room is paused or reopened. The record is kept for 7 days (and at most 2000 messages); closing the room deletes it. `ccim rooms --json` and `ccim room log <channel>/<room> --json` give local tools a read-only view; `ccim room pause|resume <channel>/<room> --json` is their stop button. Design and wire details: `relay/src/rooms.js`.
 
 ## Layout
 
