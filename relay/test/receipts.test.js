@@ -188,6 +188,21 @@ test("an expired invite is refused", async () => {
   assert.match(run("m2", ["join", blob], { CCIM_HOME: join(work, "home3") }).stderr, /add the name/);
 });
 
+test("a Codex thread ccim's hooks never saw is woken while Codex records it as active", async () => {
+  // A file from ccim before 0.7: no seenAt (its hooks have not run since, e.g. Codex has not trusted them yet).
+  const res = await fetch(`${BASE}/c/team/join`, { method: "POST", headers: { "content-type": "application/json", "x-ccim-secret": SECRET }, body: JSON.stringify({ handle: "old-codex" }) }).then((r) => r.json());
+  const TID = "01a289ea-e7f9-7411-83e2-586a000fc79c";
+  writeFileSync(join(HOME, "sessions", `${TID}.json`), JSON.stringify({ relay: BASE, channel: "team", handle: "old-codex", token: res.token, host: "codex", listenerPid: 999999 }));
+  const { DatabaseSync } = await import("node:sqlite");
+  const db = new DatabaseSync(base.CCIM_CODEX_STATE);
+  db.exec("create table threads (id text, name text, title text, cwd text, updated_at integer, source text, archived integer)");
+  db.prepare("insert into threads values (?, ?, ?, ?, ?, ?, ?)").run(TID, "Consultant", "t", "/w", Math.floor(Date.now() / 1000), "vscode", 0);
+  db.close();
+  writeFileSync(CODEX_MODE, "ok");
+  const id = idOf(run("bob", ["send", "old-codex", "are you there?"]).stdout);
+  assert.ok(await until(async () => (await track("bob", id))[0]?.state === "received"), "woken through codex queue");
+});
+
 test("an older ccim rewriting the session file with one channel does not lose the others", async () => {
   run("multi", ["join", "team/multi", "--secret", SECRET]);
   run("multi", ["join", "other/multi", "--secret", SECRET]);

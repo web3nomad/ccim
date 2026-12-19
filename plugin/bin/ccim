@@ -351,8 +351,13 @@ async function runDaemon() {
   const notified = new Map(); // key -> highest id / seq announced
   const chains = new Map();
 
+  // When a session was last active. For a Codex thread, Codex's own record of the thread counts too: it is kept
+  // whether or not ccim's hooks run (Codex runs them only once it trusts this ccim version), and files written by
+  // ccim before 0.7 have no seenAt at all.
+  let threads = new Map();
+  const lastActive = (sid, s) => Math.max(s.seenAt || 0, s.host === "codex" ? (threads.get(sid)?.updated_at || 0) * 1000 : 0);
   const reachable = async (sid, s) => {
-    if (s.host === "codex") return Date.now() - (s.seenAt || 0) < CODEX_IDLE_MS;
+    if (s.host === "codex") return !threads.get(sid)?.archived && Date.now() - lastActive(sid, s) < CODEX_IDLE_MS;
     const sock = s.inbox?.socket;
     if (!sock) return false;
     const c = sockets.get(sock);
@@ -495,7 +500,9 @@ async function runDaemon() {
     if (readJson(DAEMON, null)?.pid !== process.pid) break;
     const want = new Map();
     const hosts = new Map();
-    for (const [sid, s] of allSessions()) {
+    const sessions = allSessions();
+    threads = codexThreads(sessions.filter(([, s]) => s.host === "codex").map(([sid]) => sid));
+    for (const [sid, s] of sessions) {
       // A Claude Code session still on an older ccim has its inbox token only in its own waker's memory; until a newer
       // hook records the inbox, that waker stays and the daemon leaves the session alone.
       if (s.host !== "codex" && !s.inbox?.socket) continue;
@@ -503,7 +510,7 @@ async function runDaemon() {
       hosts.set(sid, s);
       if (!(await reachable(sid, s))) {
         const auto = Object.values(s.bindings);
-        if (auto.length && auto.every((b) => b.auto) && Date.now() - (s.seenAt || 0) > PRUNE_MS && !loadRooms(sid).memberships.length) {
+        if (auto.length && auto.every((b) => b.auto) && Date.now() - lastActive(sid, s) > PRUNE_MS && !loadRooms(sid).memberships.length) {
           for (const b of bindingsOf(s)) await api(b, "POST", "leave", null, 5000).catch(() => {});
           fs.rmSync(sessionFile(sid), { force: true });
           fs.rmSync(bindingsFile(sid), { force: true });
