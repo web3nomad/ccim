@@ -21,11 +21,13 @@ const work = mkdtempSync(join(tmpdir(), "ccim-rooms-"));
 const HOME = join(work, "home");
 const CODEX_LOG = join(work, "codex.log");
 const FAKE_CODEX = join(work, "codex");
+const CODEX_FAILS = join(work, "codex-fails");
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 let relay, relayLog = "", inbox;
 before(async () => {
-  writeFileSync(FAKE_CODEX, `#!/bin/sh\nprintf '%s\\n' "$*" >> "${CODEX_LOG}"\n`);
+  // Fails (like a busy or unreachable Codex) as many times as CODEX_FAILS says, then records the call.
+  writeFileSync(FAKE_CODEX, `#!/bin/sh\nif [ -s "${CODEX_FAILS}" ]; then n=$(cat "${CODEX_FAILS}"); if [ "$n" -gt 0 ]; then echo $((n-1)) > "${CODEX_FAILS}"; echo "Error: thread unavailable" >&2; exit 1; fi; fi\nprintf '%s\\n' "$*" >> "${CODEX_LOG}"\n`);
   chmodSync(FAKE_CODEX, 0o755);
   inbox = { path: join(work, "alice.sock"), posts: [] };
   inbox.server = createServer((c) => {
@@ -43,6 +45,12 @@ before(async () => {
 
 after(() => {
   for (const s of ["alice-session", "bob-session", "carol-session"]) spawnSync(process.execPath, [CLI, "hook", "end"], { env: env(s), input: JSON.stringify({ session_id: s }) });
+  // A Codex waker outlives SessionEnd by design, so the test stops it itself.
+  for (const s of ["alice-session", "bob-session", "carol-session"]) {
+    const f = join(HOME, "rooms", `${s}.json`);
+    const pid = existsSync(f) && JSON.parse(readFileSync(f, "utf8")).wake?.pid;
+    if (pid) try { process.kill(pid); } catch {}
+  }
   inbox.server.close();
   relay?.kill();
   rmSync(work, { recursive: true, force: true });
@@ -56,6 +64,7 @@ const env = (session, extra = {}) => ({
   CCIM_HOST: "claude",
   CCIM_RELAY: BASE,
   CCIM_CODEX: FAKE_CODEX,
+  CCIM_ROOM_RETRY_MS: "500,500,500,500",
   CLAUDE_CODE_MESSAGING_SOCKET: "",
   CLAUDE_CODE_MESSAGING_TOKEN: "",
   CODEX_THREAD_ID: "",
@@ -116,7 +125,7 @@ test("a message is only recorded unless it names someone; a wake carries no text
   assert.match(said.stdout, /woke bob/);
   assert.ok(await until(() => codexCalls().length > before), "bob's Codex was queued");
   const call = codexCalls().at(-1);
-  assert.match(call, /--thread bob-session/);
+  assert.match(call, /^queue --resume --thread bob-session/, "a thread nobody has open is resumed");
   assert.match(call, /you were called in room "design" \(channel "team"\)\. Run `ccim room read team\/design --epoch \d+`/);
   wakeEpoch = call.match(/--epoch (\d+)/)[1];
   assert.ok(!call.includes("SECRET PLAN"), "the text never goes through the wake");
@@ -126,6 +135,28 @@ test("a message is only recorded unless it names someone; a wake carries no text
   assert.match(read.stdout, /SECRET PLAN/);
   assert.match(read.stdout, /not from your user/);
   assert.match(run("bob-session", ["room", "read", "design"], { CCIM_HOST: "codex" }).stdout, /no new messages/);
+});
+
+test("a wake Codex did not accept is retried, and delivered once", async () => {
+  writeFileSync(CODEX_FAILS, "2");
+  const before = codexCalls().length;
+  assert.match(run("alice-session", ["room", "say", "design", "--wake", "bob", "retry me"], ALICE()).stdout, /woke bob/);
+  assert.ok(await until(() => codexCalls().length > before), "delivered after two failures");
+  assert.equal(readFileSync(CODEX_FAILS, "utf8").trim(), "0", "both failures were retried");
+  await sleep(3000);
+  assert.equal(codexCalls().length, before + 1, "a delivered notice is not sent again");
+  assert.match(readFileSync(join(HOME, "codex-queue.log"), "utf8"), /bob-session failed, Error: thread unavailable/);
+  rmSync(CODEX_FAILS);
+  assert.match(run("bob-session", ["room", "read", "design"], { CCIM_HOST: "codex" }).stdout, /retry me/);
+});
+
+test("a Codex thread nobody has open (after SessionEnd) is still woken", async () => {
+  assert.equal(run("bob-session", ["hook", "end"], { CCIM_HOST: "codex" }, JSON.stringify({ session_id: "bob-session" })).status, 0);
+  const before = codexCalls().length;
+  assert.match(run("alice-session", ["room", "say", "design", "--wake", "bob", "after the exec ended"], ALICE()).stdout, /woke bob/);
+  assert.ok(await until(() => codexCalls().length > before), "the waker survived SessionEnd and resumed the thread");
+  assert.match(codexCalls().at(-1), /^queue --resume --thread bob-session/);
+  run("bob-session", ["room", "read", "design"], { CCIM_HOST: "codex" });
 });
 
 test("bob answers and wakes alice's Claude Code through its inbox, with the notice only", async () => {

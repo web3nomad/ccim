@@ -11,6 +11,8 @@ const HOME = process.env.CCIM_HOME || path.join(os.homedir(), ".ccim");
 const CONFIG = path.join(HOME, "config.json");
 // Wait this long after the first message so a burst wakes the session once, not once per message.
 const BATCH_MS = 2000;
+// Retry delays of a room wake that the session did not accept; the relay also replays it on reconnect.
+const ROOM_RETRY_MS = (process.env.CCIM_ROOM_RETRY_MS || "2000,10000,30000,60000,120000,300000").split(",").map(Number);
 
 const readJson = (file, fallback) => { try { return JSON.parse(fs.readFileSync(file, "utf8")); } catch { return fallback; } };
 const writeJson = (file, data) => {
@@ -363,7 +365,9 @@ const commands = {
 
 // Codex keeps the listener alive across turns, so the hooks only restart it and hand over what focus mode held back.
 async function codexHook(s, event, input) {
-  if (event === "end") return void (alive(s.listenerPid) && process.kill(s.listenerPid));
+  // SessionEnd only means nobody has the thread open (a `codex exec` run ended, a window closed). The thread is still
+  // there and `codex queue --resume` runs it, so the listener stays; it stops when the session leaves the channel.
+  if (event === "end") return;
   // A message delivered by `codex queue` starts a turn like a typed prompt; only a real prompt means a human is present.
   if (event === "prompt") return void (!String(input.prompt || "").startsWith("[ccim]") && (await api(s, "POST", "human", {}, 2000)));
   if (event === "start" && !alive(s.listenerPid)) return startCodexListener();
@@ -387,13 +391,23 @@ function startCodexListener() {
   child.unref();
 }
 
+// Puts text into a Codex thread and asks the local Codex daemon to run it (`--resume`), so a thread that nobody
+// has open, such as one started by `codex exec`, still takes a turn. Returns true once Codex accepted the message.
+// A failed resume only warns: the message stays queued and runs when the thread is next opened, so it is logged,
+// not sent again. Codex builds without `--resume` get the plain queue.
+function codexQueue(thread, text) {
+  const run = (args) => spawnSync(process.env.CCIM_CODEX || "codex", args, { encoding: "utf8", timeout: 30000 });
+  let r = run(["queue", "--resume", "--thread", thread, "--message", text]);
+  if (r.status !== 0 && /unexpected argument '--resume'/.test(r.stderr || "")) r = run(["queue", "--thread", thread, "--message", text]);
+  const err = (r.stderr || r.error?.message || "").trim();
+  const ok = r.status === 0 && !/^Error:/m.test(err);
+  if (!ok || err) fs.appendFileSync(path.join(HOME, "codex-queue.log"), `${new Date().toISOString()} ${thread} ${ok ? "queued, " : "failed, "}${err}\n`);
+  return ok;
+}
+
 // Acks only after Codex accepted the message, so nothing is lost if the thread is gone.
 async function deliverToCodex(s, messages) {
-  const r = spawnSync(process.env.CCIM_CODEX || "codex", ["queue", "--thread", sessionId, "--message", format(s, messages)], { encoding: "utf8", timeout: 30000 });
-  if (r.status !== 0 || /^Error:/m.test(r.stderr || "")) {
-    fs.appendFileSync(path.join(HOME, "codex-queue.log"), `${new Date().toISOString()} ${sessionId} ${(r.stderr || r.error?.message || "").trim()}\n`);
-    return false;
-  }
+  if (!codexQueue(sessionId, format(s, messages))) return false;
   await api(s, "POST", "ack", { ids: messages.map((m) => m.id) }).catch(() => {});
   return true;
 }
@@ -784,17 +798,29 @@ Object.assign(commands, {
     const host = loadRooms().host || "claude";
     const watching = new Map();
     const notified = new Map();
+    const chains = new Map();
 
-    const deliver = async (m, notice) => {
-      if ((notified.get(roomKey(m)) || 0) >= notice.seq) return;
+    // One delivery at a time per room. A notice counts as notified only after the session accepted it; a failed
+    // attempt (relay unreachable, codex queue failed, inbox socket closed) is retried with backoff. A newer notice
+    // that gets through makes the pending retries of older ones no-ops.
+    const attempt = async (m, notice) => {
+      if (!mine() || (notified.get(roomKey(m)) || 0) >= notice.seq) return "done";
       const st = await roomApi(m, "GET", "room-state").catch(() => null);
-      if (st?.status !== 200 || st.paused || st.epoch !== notice.epoch) return;
-      notified.set(roomKey(m), notice.seq);
-      if (host === "codex") {
-        spawnSync(process.env.CCIM_CODEX || "codex", ["queue", "--thread", sessionId, "--message", ROOM_WAKE_TEXT(m, notice.epoch)], { encoding: "utf8", timeout: 30000 });
-      } else {
-        await postToInbox(socket, token, ROOM_WAKE_TEXT(m, notice.epoch));
-      }
+      if (!st) return "retry";
+      if (st.status !== 200 || st.paused || st.epoch !== notice.epoch) return "done";
+      const text = ROOM_WAKE_TEXT(m, notice.epoch);
+      const ok = host === "codex" ? codexQueue(sessionId, text) : await postToInbox(socket, token, text);
+      if (!ok) return "retry";
+      notified.set(roomKey(m), Math.max(notified.get(roomKey(m)) || 0, notice.seq));
+      return "done";
+    };
+    const deliver = (m, notice, tries = 0) => {
+      const k = roomKey(m);
+      const next = (chains.get(k) || Promise.resolve()).then(() => attempt(m, notice)).then((r) => {
+        if (r === "retry" && tries < ROOM_RETRY_MS.length) setTimeout(() => deliver(m, notice, tries + 1), ROOM_RETRY_MS[tries]);
+      });
+      chains.set(k, next);
+      return next;
     };
 
     const run = async (m) => {
@@ -842,7 +868,8 @@ Object.assign(commands, {
 async function roomHook(event, input) {
   const r = loadRooms();
   if (!r.memberships.length) return;
-  if (event === "end") return void (alive(r.wake?.pid) && process.kill(r.wake.pid));
+  // A Codex thread outlives SessionEnd and is woken with `codex queue --resume`; its waker stops when it leaves its rooms.
+  if (event === "end") return void ((r.host || detectHost()) !== "codex" && alive(r.wake?.pid) && process.kill(r.wake.pid));
   if (event === "prompt") {
     if (String(input.prompt || "").startsWith("[ccim]")) return;
     await Promise.all(r.memberships.map((m) => roomApi(m, "POST", "room-human", {}, 2000).catch(() => {})));
