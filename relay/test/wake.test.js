@@ -1,11 +1,11 @@
-// End-to-end for the Claude Code waker: a local relay, the real plugin/bin/ccim, and a stand-in for the
-// Claude Code inbox socket that records every line posted to it. All channel secrets are generated here.
+// End-to-end for waking sessions through the per-machine daemon: a local relay, the real plugin/bin/ccim, and
+// stand-ins for the Claude Code inbox socket that record every line posted to them. All channel secrets are generated here.
 
 import { test, before, after } from "node:test";
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import { createServer } from "node:net";
-import { mkdtempSync, rmSync, readFileSync, existsSync } from "node:fs";
+import { mkdtempSync, rmSync, readFileSync, writeFileSync, existsSync, mkdirSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -14,6 +14,7 @@ import { randomBytes } from "node:crypto";
 const RELAY_DIR = join(dirname(fileURLToPath(import.meta.url)), "..");
 const CLI = join(RELAY_DIR, "..", "plugin", "bin", "ccim");
 const PORT = 20000 + Math.floor(Math.random() * 1000);
+const INSPECTOR = 30000 + Math.floor(Math.random() * 1000);
 const BASE = `http://localhost:${PORT}`;
 const SECRET = randomBytes(24).toString("base64url");
 const work = mkdtempSync(join(tmpdir(), "ccim-wake-"));
@@ -23,7 +24,7 @@ let relay, relayLog = "";
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 before(async () => {
-  relay = spawn(join(RELAY_DIR, "node_modules", ".bin", "wrangler"), ["dev", "--local", "--port", String(PORT), "--persist-to", join(work, "state"), "--show-interactive-dev-session=false"], { cwd: RELAY_DIR, stdio: ["ignore", "pipe", "pipe"] });
+  relay = spawn(join(RELAY_DIR, "node_modules", ".bin", "wrangler"), ["dev", "--local", "--port", String(PORT), "--inspector-port", String(INSPECTOR), "--persist-to", join(work, "state"), "--show-interactive-dev-session=false"], { cwd: RELAY_DIR, stdio: ["ignore", "pipe", "pipe"] });
   relay.stdout.on("data", (d) => (relayLog += d));
   relay.stderr.on("data", (d) => (relayLog += d));
   for (let i = 0; i < 120 && !/Ready on/.test(relayLog); i++) await sleep(500);
@@ -32,8 +33,7 @@ before(async () => {
 
 after(() => {
   for (const s of sockets) s.server.close();
-  // Stop any waker the tests left running before removing their state.
-  spawnSync(process.execPath, [CLI, "leave"], { env: env("alice-session"), encoding: "utf8" });
+  spawnSync(process.execPath, [CLI, "daemon", "stop"], { env: env("x"), encoding: "utf8" });
   relay?.kill();
   rmSync(work, { recursive: true, force: true });
 });
@@ -59,6 +59,8 @@ const env = (session, extra = {}) => ({
   CCIM_SESSION: session,
   CCIM_HOST: "claude",
   CCIM_RELAY: BASE,
+  CCIM_SCAN_MS: "300",
+  CCIM_CLAUDE: "/usr/bin/false",
   CLAUDE_CODE_MESSAGING_SOCKET: "",
   CLAUDE_CODE_MESSAGING_TOKEN: "",
   CODEX_THREAD_ID: "",
@@ -66,26 +68,30 @@ const env = (session, extra = {}) => ({
 });
 const run = (session, args, extra, input) => spawnSync(process.execPath, [CLI, ...args], { env: env(session, extra), encoding: "utf8", input });
 const sessionState = (session) => JSON.parse(readFileSync(join(HOME, "sessions", `${session}.json`), "utf8"));
+const daemon = () => JSON.parse(readFileSync(join(HOME, "daemon.json"), "utf8"));
 const alive = (pid) => { try { return process.kill(pid, 0), true; } catch { return false; } };
 async function until(cond, ms = 15000) {
   for (let t = 0; t < ms && !cond(); t += 100) await sleep(100);
   return cond();
 }
 const posted = (box) => box.posts.map((lines) => lines.at(-1).message.content);
+const hook = (session, event, extra, body = {}) => run(session, ["hook", event], extra, JSON.stringify({ session_id: session, ...body }));
+const online = async (handle) => JSON.parse(run("bob-session", ["roster", "--json"]).stdout).find((r) => r.handle === handle)?.reachable;
 
 let alice, aliceSock;
 
-test("join in a Claude Code session with an inbox starts a waker; nothing else to run", async () => {
+test("join in a Claude Code session with an inbox starts the daemon; nothing else to run", async () => {
   aliceSock = fakeInbox("alice");
   alice = { CLAUDE_CODE_MESSAGING_SOCKET: `uds:${aliceSock.path}`, CLAUDE_CODE_MESSAGING_TOKEN: "tok-alice" };
   const j = run("alice-session", ["join", "wake-test/alice", "--secret", SECRET], alice);
   assert.equal(j.status, 0, j.stderr);
   assert.match(j.stdout, /listening: new messages wake this session/);
+  assert.ok(await until(() => existsSync(join(HOME, "daemon.json")) && alive(daemon().pid)), "daemon running");
   const s = sessionState("alice-session");
-  assert.ok(s.wake?.pid && alive(s.wake.pid), "waker running");
-  assert.equal(s.wake.socket, `uds:${aliceSock.path}`);
-  assert.ok(!("token" in s.wake), "inbox token is not written to disk");
-  assert.match(run("alice-session", ["status"], alice).stdout, /listener waking this session/);
+  assert.equal(s.inbox.socket, `uds:${aliceSock.path}`);
+  assert.equal(s.bindings["wake-test"].handle, "alice");
+  assert.equal(s.channel, "wake-test", "an older ccim still finds the binding at the top level");
+  assert.match(run("alice-session", ["status"], alice).stdout, /daemon running/);
   assert.equal(run("bob-session", ["join", "wake-test/bob", "--secret", SECRET]).status, 0);
 });
 
@@ -106,7 +112,7 @@ test("a message wakes the session with a fixed notice only; the text is read wit
   assert.match(run("alice-session", ["inbox"], alice).stdout, /no new messages/, "inbox acks what it printed");
 });
 
-test("a burst wakes once, and the waker does not wake again for messages it already announced", async () => {
+test("a burst wakes once, and the daemon does not wake again for messages it already announced", async () => {
   const before = aliceSock.posts.length;
   for (const t of ["one", "two", "three"]) run("bob-session", ["send", "alice", t]);
   assert.ok(await until(() => aliceSock.posts.length > before));
@@ -116,17 +122,17 @@ test("a burst wakes once, and the waker does not wake again for messages it alre
   for (const t of ["one", "two", "three"]) assert.match(out, new RegExp(`\\n${t}\\n`));
 });
 
-test("the prompt hook skips turns the waker started, and resets the guard for real typing", async () => {
-  const hook = (prompt) => run("alice-session", ["hook", "prompt"], alice, JSON.stringify({ session_id: "alice-session", prompt }));
+test("the prompt hook skips turns a wake started, and resets the guard for real typing", async () => {
+  const prompt = (p) => hook("alice-session", "prompt", alice, { prompt: p });
   // 256 sends with no human, then a wake-started turn must not reset the counter. alice reads as she goes so her queue (200 at most) never fills first.
   for (let i = 0; i < 300; i++) {
     if (i % 50 === 49) run("alice-session", ["inbox"], alice);
     if (run("bob-session", ["send", "alice", `loop ${i}`]).status !== 0) break;
   }
   assert.match(run("bob-session", ["send", "alice", "x"]).stderr, /blocked/);
-  hook(posted(aliceSock).at(-1) || '[ccim] new message(s) in channel "wake-test"');
+  prompt(posted(aliceSock).at(-1) || '[ccim] new message(s) in channel "wake-test"');
   assert.match(run("bob-session", ["send", "alice", "x"]).stderr, /blocked/, "a wake is not a human");
-  hook("let's carry on");
+  prompt("let's carry on");
   assert.equal(run("bob-session", ["send", "alice", "after a human typed"]).status, 0);
   run("alice-session", ["inbox"], alice);
 });
@@ -134,55 +140,101 @@ test("the prompt hook skips turns the waker started, and resets the guard for re
 test("the stop hook hands over anything unread at the end of a turn", async () => {
   run("bob-session", ["send", "alice", "arrived while busy"]);
   await sleep(2500);
-  const stop = run("alice-session", ["hook", "stop"], alice, JSON.stringify({ session_id: "alice-session" }));
+  const stop = hook("alice-session", "stop", alice);
   assert.equal(stop.status, 2);
   assert.match(stop.stderr, /arrived while busy/);
-  const again = run("alice-session", ["hook", "stop"], alice, JSON.stringify({ session_id: "alice-session" }));
-  assert.equal(again.status, 0, "nothing left");
+  assert.equal(hook("alice-session", "stop", alice).status, 0, "nothing left");
 });
 
-test("a resumed session (new socket) gets a new waker and the old one exits", async () => {
-  const oldPid = sessionState("alice-session").wake.pid;
+test("a resumed session (new socket) is woken on the new socket only", async () => {
+  const before = aliceSock.posts.length;
   const resumed = fakeInbox("alice-resumed");
   alice = { CLAUDE_CODE_MESSAGING_SOCKET: `uds:${resumed.path}`, CLAUDE_CODE_MESSAGING_TOKEN: "tok-alice-2" };
-  const start = run("alice-session", ["hook", "start"], alice, JSON.stringify({ session_id: "alice-session" }));
+  const start = hook("alice-session", "start", alice);
   assert.match(start.stdout, /wake it with a note to run `ccim inbox`/);
-  const s = sessionState("alice-session");
-  assert.notEqual(s.wake.pid, oldPid);
-  assert.ok(await until(() => !alive(oldPid)), "old waker exited");
+  await sleep(1000);
   run("bob-session", ["send", "alice", "after resume"]);
   assert.ok(await until(() => resumed.posts.length === 1), "new socket woken");
   assert.deepEqual(resumed.posts[0][0], { type: "auth", token: "tok-alice-2" });
+  assert.equal(aliceSock.posts.length, before, "the old socket is not used any more");
   aliceSock = resumed;
   run("alice-session", ["inbox"], alice);
 });
 
-test("an upgraded session: a print-and-exit listener from before is replaced by the waker", async () => {
-  const env0 = { CCIM_SESSION: "carol-session" };
+test("an upgraded session: a per-session listener from an older ccim is stopped, the daemon takes over", async () => {
   assert.equal(run("carol-session", ["join", "wake-test/carol", "--secret", SECRET]).status, 0);
   const old = spawn(process.execPath, [CLI, "listen"], { env: env("carol-session"), stdio: "ignore" });
-  assert.ok(await until(() => sessionState("carol-session").listenerPid === old.pid), "old-style listener recorded");
+  await sleep(1000);
+  // What an older ccim left on disk: one binding at the top level and the pid of its listener.
+  const s = sessionState("carol-session");
+  writeFileSync(join(HOME, "sessions", "carol-session.json"), JSON.stringify({ relay: s.relay, channel: s.channel, handle: s.handle, token: s.token, host: "claude", listenerPid: old.pid }));
   const box = fakeInbox("carol");
-  const carol = { CLAUDE_CODE_MESSAGING_SOCKET: `uds:${box.path}`, ...env0 };
-  run("carol-session", ["hook", "stop"], carol, JSON.stringify({ session_id: "carol-session" }));
+  const carol = { CLAUDE_CODE_MESSAGING_SOCKET: `uds:${box.path}` };
+  hook("carol-session", "start", carol);
   assert.ok(await until(() => old.exitCode !== null || old.signalCode !== null), "old listener stopped");
-  assert.ok(alive(sessionState("carol-session").wake.pid));
+  await sleep(1000);
   run("bob-session", ["send", "carol", "hi carol"]);
   assert.ok(await until(() => box.posts.length === 1));
+  assert.match(run("carol-session", ["inbox"], carol).stdout, /hi carol/);
   run("carol-session", ["leave"], carol);
 });
 
-test("the session goes away: the waker exits and leaves the messages queued", async () => {
-  const pid = sessionState("alice-session").wake.pid;
+test("a session still on an older ccim (no inbox recorded) keeps its own waker; the daemon leaves it alone", async () => {
+  assert.equal(run("gina-session", ["join", "wake-test/gina", "--secret", SECRET]).status, 0);
+  const s = sessionState("gina-session");
+  const old = spawn("bash", ["-c", 'exec -a "node ccim wake" sleep 30'], { stdio: "ignore" });
+  await sleep(300);
+  writeFileSync(join(HOME, "sessions", "gina-session.json"), JSON.stringify({ relay: s.relay, channel: s.channel, handle: s.handle, token: s.token, host: "claude", wake: { socket: "uds:/nowhere", pid: old.pid } }));
+  await sleep(1500);
+  assert.ok(alive(old.pid), "the older waker is not stopped");
+  old.kill();
+  run("gina-session", ["leave"]);
+});
+
+test("the session goes away: it shows offline, messages wait, and it is woken for them when it is back", async () => {
   aliceSock.server.close();
   sockets.splice(sockets.indexOf(aliceSock), 1);
-  run("bob-session", ["send", "alice", "nobody home"]);
-  assert.ok(await until(() => !alive(pid), 20000), "waker exited once the socket was gone");
+  for (let i = 0; i < 100 && (await online("alice")) === "online"; i++) await sleep(300);
+  assert.match(run("bob-session", ["send", "alice", "nobody home"]).stdout, /offline, queued/);
   const box = fakeInbox("alice-back");
   alice = { CLAUDE_CODE_MESSAGING_SOCKET: `uds:${box.path}` };
-  run("alice-session", ["hook", "start"], alice, JSON.stringify({ session_id: "alice-session" }));
-  assert.ok(await until(() => box.posts.length === 1), "restarted waker wakes for what was queued");
+  hook("alice-session", "start", alice);
+  assert.ok(await until(() => box.posts.length === 1), "woken for what was queued");
   assert.match(run("alice-session", ["inbox"], alice).stdout, /nobody home/);
+  aliceSock = box;
+});
+
+test("SessionEnd of a Claude Code session takes it offline at once", async () => {
+  hook("alice-session", "end", alice);
+  assert.equal(sessionState("alice-session").inbox, null);
+  for (let i = 0; i < 100 && (await online("alice")) === "online"; i++) await sleep(300);
+  assert.match(run("bob-session", ["send", "alice", "after end"]).stdout, /offline, queued/);
+  hook("alice-session", "start", alice);
+  assert.ok(await until(() => aliceSock.posts.length >= 1 && /for "alice"/.test(posted(aliceSock).at(-1))));
+  run("alice-session", ["inbox"], alice);
+});
+
+test("a restarted daemon wakes once for what is still unread", async () => {
+  const before = aliceSock.posts.length;
+  run("alice-session", ["daemon", "stop"], alice);
+  for (let i = 0; i < 100 && (await online("alice")) === "online"; i++) await sleep(300);
+  run("bob-session", ["send", "alice", "while the daemon was down"]);
+  hook("alice-session", "prompt", alice, { prompt: "typing" });
+  assert.ok(await until(() => aliceSock.posts.length === before + 1), "one wake after the restart");
+  await sleep(2500);
+  assert.equal(aliceSock.posts.length, before + 1, "not woken twice");
+  assert.match(run("alice-session", ["inbox"], alice).stdout, /while the daemon was down/);
+});
+
+test("an older ccim never replaces a newer daemon", async () => {
+  const real = daemon();
+  const dummy = spawn("sleep", ["30"], { stdio: "ignore" });
+  writeFileSync(join(HOME, "daemon.json"), JSON.stringify({ ...real, pid: dummy.pid, version: "99.0.0" }));
+  hook("alice-session", "prompt", alice, { prompt: "typing" });
+  await sleep(500);
+  assert.equal(daemon().pid, dummy.pid, "the newer one stays");
+  dummy.kill();
+  writeFileSync(join(HOME, "daemon.json"), JSON.stringify(real));
 });
 
 test("without an inbox socket (plain CLI, e.g. OpenClaw) listen keeps the print-and-exit behaviour", async () => {
@@ -195,11 +247,11 @@ test("without an inbox socket (plain CLI, e.g. OpenClaw) listen keeps the print-
   assert.ok(await until(() => l.exitCode !== null));
   assert.match(out, /plain cli/);
   assert.match(out, /then run `ccim listen` in the background again/);
-  assert.ok(!existsSync(join(HOME, "sessions", "dave-session.json")) || !sessionState("dave-session").wake);
+  assert.equal(sessionState("dave-session").inbox, null);
 });
 
-test("leave stops the waker", async () => {
-  const pid = sessionState("alice-session").wake.pid;
+test("leave removes the binding; the relay forgets the member", async () => {
   run("alice-session", ["leave"], alice);
-  assert.ok(await until(() => !alive(pid)));
+  assert.match(run("alice-session", ["inbox"], alice).stderr, /has not joined a channel/);
+  assert.match(run("bob-session", ["send", "alice", "gone?"]).stderr, /no "alice"/);
 });

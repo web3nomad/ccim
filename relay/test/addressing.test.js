@@ -1,0 +1,264 @@
+// End-to-end for addressing sessions by name: several channels per session, the innermost session as sender,
+// joining the auto-join channel by itself, taking over the state of a restarted session, the roster, renaming, and
+// `ccim spawn codex`. A local relay, the real plugin/bin/ccim, a stand-in `claude agents`, a stand-in `codex`, and
+// fake Claude Code inbox sockets. All channel secrets are generated here.
+
+import { test, before, after } from "node:test";
+import assert from "node:assert/strict";
+import { spawn, spawnSync } from "node:child_process";
+import { createServer } from "node:net";
+import { mkdtempSync, rmSync, readFileSync, writeFileSync, existsSync, chmodSync, mkdirSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, dirname } from "node:path";
+import { fileURLToPath } from "node:url";
+import { randomBytes, randomUUID } from "node:crypto";
+
+const RELAY_DIR = join(dirname(fileURLToPath(import.meta.url)), "..");
+const CLI = join(RELAY_DIR, "..", "plugin", "bin", "ccim");
+const PORT = 21000 + Math.floor(Math.random() * 1000);
+const INSPECTOR = 31000 + Math.floor(Math.random() * 1000);
+const BASE = `http://localhost:${PORT}`;
+const SECRET_A = randomBytes(24).toString("base64url");
+const SECRET_B = randomBytes(24).toString("base64url");
+const work = mkdtempSync(join(tmpdir(), "ccim-addr-"));
+const HOME = join(work, "home");
+const AGENTS = join(work, "agents.json");
+const FAKE_CLAUDE = join(work, "claude");
+const FAKE_CODEX = join(work, "codex");
+const CODEX_LOG = join(work, "codex.log");
+const THREAD = randomUUID();
+const ERIN9 = "e9e9e9e9-0000-4000-8000-000000000009";
+
+let relay, relayLog = "";
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+before(async () => {
+  writeFileSync(AGENTS, "[]");
+  writeFileSync(FAKE_CLAUDE, `#!/bin/sh\ncat "${AGENTS}"\n`);
+  // `codex exec` announces a thread and keeps running a moment, like a real task; `codex queue` is recorded.
+  writeFileSync(FAKE_CODEX, `#!/bin/sh\nprintf '%s\\n' "$*" >> "${CODEX_LOG}"\nif [ "$1" = exec ]; then echo '{"type":"thread.started","thread_id":"${THREAD}"}'; sleep 2; fi\n`);
+  chmodSync(FAKE_CLAUDE, 0o755);
+  chmodSync(FAKE_CODEX, 0o755);
+  relay = spawn(join(RELAY_DIR, "node_modules", ".bin", "wrangler"), ["dev", "--local", "--port", String(PORT), "--inspector-port", String(INSPECTOR), "--persist-to", join(work, "state"), "--show-interactive-dev-session=false"], { cwd: RELAY_DIR, stdio: ["ignore", "pipe", "pipe"] });
+  relay.stdout.on("data", (d) => (relayLog += d));
+  relay.stderr.on("data", (d) => (relayLog += d));
+  for (let i = 0; i < 120 && !/Ready on/.test(relayLog); i++) await sleep(500);
+  assert.match(relayLog, /Ready on/, relayLog);
+});
+
+after(() => {
+  for (const s of sockets) s.server.close();
+  spawnSync(process.execPath, [CLI, "daemon", "stop"], { env: env("x"), encoding: "utf8" });
+  relay?.kill();
+  rmSync(work, { recursive: true, force: true });
+});
+
+const sockets = [];
+function fakeInbox(name) {
+  const path = join(work, `${name}.sock`);
+  const box = { path, posts: [] };
+  box.server = createServer((c) => {
+    let buf = "";
+    c.on("data", (d) => (buf += d));
+    c.on("end", () => buf.trim() && box.posts.push(buf.trim().split("\n").map((l) => JSON.parse(l))));
+  });
+  box.server.listen(path);
+  sockets.push(box);
+  return box;
+}
+
+const base = {
+  ...process.env,
+  CCIM_HOME: HOME,
+  CCIM_RELAY: BASE,
+  CCIM_SCAN_MS: "300",
+  CCIM_CLAUDE: FAKE_CLAUDE,
+  CCIM_CODEX: FAKE_CODEX,
+  CCIM_CODEX_STATE: join(work, "no-codex-state.sqlite"),
+  CLAUDE_CODE_MESSAGING_SOCKET: "",
+  CLAUDE_CODE_MESSAGING_TOKEN: "",
+  CLAUDE_CODE_SESSION_ID: "",
+  CODEX_THREAD_ID: "",
+  CODEX_SANDBOX: "",
+  CCIM_SPAWN: "",
+  CCIM_CODEX_IDLE_MS: String(20 * 86400000),
+};
+const env = (session, extra = {}) => ({ ...base, CCIM_SESSION: session, CCIM_HOST: "claude", ...extra });
+const run = (session, args, extra, input) => spawnSync(process.execPath, [CLI, ...args], { env: env(session, extra), encoding: "utf8", input });
+const hook = (session, event, extra, body = {}) => run(session, ["hook", event], extra, JSON.stringify({ session_id: session, cwd: "/work/" + session, ...body }));
+const state = (session) => JSON.parse(readFileSync(join(HOME, "sessions", `${session}.json`), "utf8"));
+const codexCalls = () => (existsSync(CODEX_LOG) ? readFileSync(CODEX_LOG, "utf8").trim().split("\n").filter(Boolean) : []);
+async function until(cond, ms = 15000) {
+  for (let t = 0; t < ms && !(await cond()); t += 100) await sleep(100);
+  return cond();
+}
+
+test("setup: bob is in two channels, alice in one", async () => {
+  assert.equal(run("bob", ["join", "team-a/bob", "--secret", SECRET_A]).status, 0);
+  assert.equal(run("bob", ["join", "team-b/bob", "--secret", SECRET_B]).status, 0);
+  assert.deepEqual(Object.keys(state("bob").bindings).sort(), ["team-a", "team-b"]);
+  assert.equal(run("alice", ["join", "team-a/alice", "--secret", SECRET_A]).status, 0);
+  assert.equal(run("carol", ["join", "team-b/carol", "--secret", SECRET_B]).status, 0);
+  assert.equal(run("dup", ["join", "team-b/alice", "--secret", SECRET_B]).status, 0);
+});
+
+test("send finds the name across channels; an ambiguous name must say the channel", async () => {
+  assert.match(run("bob", ["send", "carol", "hi carol"]).stdout, /#\d+ -> team-b\/carol/);
+  assert.match(run("bob", ["send", "alice", "hi"]).stderr, /"alice" is in several channels; use one of: team-a\/alice, team-b\/alice/);
+  assert.match(run("bob", ["send", "team-a/alice", "hi alice"]).stdout, /-> team-a\/alice/);
+  assert.match(run("bob", ["send", "nobody", "x"]).stderr, /no "nobody" in your channels/);
+  assert.match(run("bob", ["send", "*", "x"]).stderr, /several channels/);
+  // Inbox reads every channel.
+  run("alice", ["send", "bob", "from a"]);
+  run("carol", ["send", "bob", "from b"]);
+  const out = run("bob", ["inbox"]).stdout;
+  assert.match(out, /channel "team-a"[\s\S]*from a/);
+  assert.match(out, /channel "team-b"[\s\S]*from b/);
+});
+
+test("the sender is the innermost session: Codex started from a Claude Code shell is Codex", async () => {
+  const ps = join(work, "ps.txt");
+  const who = (tree, extra = {}) => {
+    writeFileSync(ps, tree);
+    const r = spawnSync(process.execPath, [CLI, "whoami", "--json"], { env: { ...base, CLAUDE_CODE_SESSION_ID: "claude-outer", CODEX_THREAD_ID: "codex-inner", CCIM_FAKE_PS: ps, CCIM_FAKE_PID: "300", ...extra }, encoding: "utf8" });
+    return JSON.parse(r.stdout);
+  };
+  // shell 300 <- codex 200 <- zsh 150 <- claude 100
+  assert.deepEqual(who("300 200 /bin/zsh\n200 150 codex\n150 100 /bin/zsh\n100 1 claude\n"), { session: "codex-inner", client: "codex", channels: {} });
+  // shell 300 <- claude 200 <- zsh 150 <- codex 100: a Claude Code started from Codex is Claude Code.
+  assert.deepEqual(who("300 200 /bin/zsh\n200 150 claude\n150 100 /bin/zsh\n100 1 /Users/x/.codex/bin/codex-code-mode-host\n").session, "claude-outer");
+  // No process list (Codex's sandbox): the sandbox marker decides.
+  const r = spawnSync(process.execPath, [CLI, "whoami", "--json"], { env: { ...base, CLAUDE_CODE_SESSION_ID: "claude-outer", CODEX_THREAD_ID: "codex-inner", CODEX_SANDBOX: "seatbelt", PATH: "/nonexistent" }, encoding: "utf8" });
+  assert.equal(JSON.parse(r.stdout).session, "codex-inner");
+});
+
+test("auto-join: a session joins the channel by itself under its own name, never taking another's", async () => {
+  writeFileSync(join(HOME, "autojoin.json"), JSON.stringify({ channel: "team-a", enabled: true }));
+  const erin = fakeInbox("erin");
+  writeFileSync(AGENTS, JSON.stringify([{ sessionId: "erin-1", name: "Erin Task", state: "working", cwd: "/work/erin" }, { sessionId: "erin-2", name: "Erin Task", state: "working" }]));
+  const start = hook("erin-1", "start", { CLAUDE_CODE_MESSAGING_SOCKET: `uds:${erin.path}` });
+  assert.match(start.stdout, /joined to channel "team-a" as "erin-task"/);
+  const erin2 = fakeInbox("erin2");
+  hook("erin-2", "start", { CLAUDE_CODE_MESSAGING_SOCKET: `uds:${erin2.path}` });
+  assert.equal(state("erin-2").bindings["team-a"].handle, "erin-task-erin", "same name: the second gets a suffix");
+  // A Codex thread without a usable name gets one from its id.
+  hook("0a1b2c3d-thread", "start", { CCIM_HOST: "codex" });
+  assert.equal(state("0a1b2c3d-thread").bindings["team-a"].handle, "codex-0a1b2c3d");
+  // A session in no channel and with auto-join off leaves no file behind.
+  writeFileSync(join(HOME, "autojoin.json"), JSON.stringify({ channel: "team-a", enabled: false }));
+  hook("frank", "start", {});
+  assert.ok(!existsSync(join(HOME, "sessions", "frank.json")));
+  writeFileSync(join(HOME, "autojoin.json"), JSON.stringify({ channel: "team-a", enabled: true }));
+  // Messages by name reach it through the daemon.
+  run("bob", ["send", "team-a/erin-task", "welcome"]);
+  assert.ok(await until(() => erin.posts.length === 1), "erin woken");
+  assert.match(run("erin-1", ["inbox"]).stdout, /welcome/);
+});
+
+test("leaving the auto-join channel sticks", async () => {
+  assert.match(run("erin-2", ["leave"]).stdout, /will not join it again by itself/);
+  hook("erin-2", "start", {});
+  assert.equal(state("erin-2").bindings["team-a"], undefined);
+});
+
+test("a Claude Code session reopened under a new id takes over the state of its name", async () => {
+  // erin-1 restarts as erin-9: its socket is gone, the name is the same.
+  sockets.find((s) => s.path.endsWith("erin.sock")).server.close();
+  writeFileSync(AGENTS, JSON.stringify([{ sessionId: ERIN9, name: "Erin Task", state: "working" }, { sessionId: "erin-2", name: "Erin Task" }]));
+  const back = fakeInbox("erin-back");
+  const start = hook(ERIN9, "start", { CLAUDE_CODE_MESSAGING_SOCKET: `uds:${back.path}` });
+  assert.match(start.stdout, /as "erin-task"/);
+  assert.ok(!existsSync(join(HOME, "sessions", "erin-1.json")));
+  run("bob", ["send", "team-a/erin-task", "after restart"]);
+  assert.ok(await until(() => back.posts.length === 1));
+  assert.match(run(ERIN9, ["inbox"]).stdout, /after restart/);
+});
+
+test("roster: every member of the auto-join channel, with client, id and reachability", async () => {
+  const rows = JSON.parse(run("bob", ["roster", "--json"]).stdout);
+  const erin = rows.find((r) => r.handle === "erin-task");
+  assert.equal(erin.client, "claude");
+  assert.equal(erin.id, ERIN9);
+  assert.equal(erin.name, "Erin Task");
+  assert.equal(erin.state, "working");
+  assert.ok(["online", "offline"].includes(erin.reachable));
+  assert.ok(rows.every((r) => r.channel === "team-a"), "only the auto-join channel");
+  assert.equal(rows.find((r) => r.handle === "codex-0a1b2c3d").client, "codex");
+  assert.match(run("bob", ["who", "--all"]).stdout, /team-a\/erin-task {2}claude {2}e9e9e9e9/);
+  // Reaching a local session by its id.
+  assert.match(run("bob", ["send", "e9e9e9e9", "by id"]).stdout, /-> team-a\/erin-task/);
+  run(ERIN9, ["inbox"]);
+});
+
+test("rename: the new name is taken, the old one is gone; unread messages block it", async () => {
+  run("bob", ["send", "team-a/erin-task", "unread"]);
+  assert.match(run(ERIN9, ["name", "erin"]).stderr, /waiting under "erin-task"/);
+  run(ERIN9, ["inbox"]);
+  assert.match(run(ERIN9, ["name", "bob"]).stderr, /"bob" is taken/);
+  assert.match(run(ERIN9, ["name", "erin"]).stdout, /now "erin" in channel "team-a" \(was "erin-task"\)/);
+  assert.match(run("bob", ["send", "team-a/erin-task", "x"]).stderr, /no "erin-task"/);
+  assert.match(run("bob", ["send", "team-a/erin", "hello erin"]).stdout, /-> team-a\/erin/);
+  run(ERIN9, ["inbox"]);
+});
+
+test("spawn codex: the session has its name from the start and gets messages through codex queue --resume", async () => {
+  writeFileSync(join(HOME, "config.json"), JSON.stringify({ ...JSON.parse(readFileSync(join(HOME, "config.json"), "utf8")), managers: ["bob"] }));
+  const out = run("bob", ["spawn", "codex", "fix-login", "--cwd", work, "fix the login bug"]);
+  assert.equal(out.status, 0, out.stderr);
+  assert.match(out.stdout, new RegExp(`started Codex session "fix-login" \\(thread ${THREAD}\\)`));
+  assert.match(out.stdout, /reports to "bob"/);
+  const exec = readFileSync(CODEX_LOG, "utf8");
+  assert.match(exec, /fix the login bug/);
+  assert.match(exec, /Your ccim name is "fix-login" in channel "team-a"/);
+  assert.match(exec, /report to "bob"/);
+  assert.match(exec, /"bob" speak for your user/);
+  assert.equal(state(THREAD).bindings["team-a"].handle, "fix-login");
+  assert.equal(state(THREAD).host, "codex");
+  // The thread's own first hook finds its state already there and does not join again under another name.
+  hook(THREAD, "start", { CCIM_HOST: "codex", CCIM_SPAWN: "fix-login" });
+  assert.deepEqual(Object.keys(state(THREAD).bindings), ["team-a"]);
+  assert.match(run("bob", ["spawn", "codex", "fix-login", "--cwd", work, "again"]).stderr, /"fix-login" is taken/);
+
+  const before = codexCalls().filter((c) => c.startsWith("queue")).length;
+  run("bob", ["send", "team-a/fix-login", "how is it going?"]);
+  assert.ok(await until(() => codexCalls().filter((c) => c.startsWith("queue")).length > before), "codex queued");
+  const q = codexCalls().filter((c) => c.startsWith("queue")).at(-1);
+  assert.match(q, new RegExp(`^queue --resume --thread ${THREAD} --message \\[ccim\\] new message\\(s\\) in channel "team-a" for "fix-login"`));
+  assert.ok(!q.includes("how is it going"), "only the notice goes into Codex");
+});
+
+test("spawn: if the thread's hook runs first, it claims the name itself", async () => {
+  // Simulate the order: the pending name exists, the thread's SessionStart arrives before spawn reads the thread id.
+  mkdirSync(join(HOME, "spawn"), { recursive: true });
+  const config = JSON.parse(readFileSync(join(HOME, "config.json"), "utf8"));
+  const joined = await fetch(`${BASE}/c/team-a/join`, { method: "POST", headers: { "content-type": "application/json", "x-ccim-secret": config.channels["team-a"].secret }, body: JSON.stringify({ handle: "early-bird", ifAbsent: true }) }).then((r) => r.json());
+  writeFileSync(join(HOME, "spawn", "early-bird.pending.json"), JSON.stringify({ relay: BASE, channel: "team-a", token: joined.token, cwd: work, at: Date.now() }));
+  hook("thread-early", "start", { CCIM_HOST: "codex", CCIM_SPAWN: "early-bird" });
+  assert.equal(state("thread-early").bindings["team-a"].handle, "early-bird");
+  assert.ok(!existsSync(join(HOME, "spawn", "early-bird.pending.json")));
+});
+
+test("a Codex turn end announces focus-held messages once, never in a loop", async () => {
+  run(THREAD, ["focus", "on"], { CCIM_HOST: "codex" });
+  run("bob", ["send", "team-a/fix-login", "held back"]);
+  const n = () => codexCalls().filter((c) => c.startsWith("queue")).length;
+  await sleep(2500);
+  const before = n();
+  hook(THREAD, "stop", { CCIM_HOST: "codex" });
+  assert.equal(n(), before + 1, "announced once");
+  hook(THREAD, "stop", { CCIM_HOST: "codex" });
+  assert.equal(n(), before + 1, "not again for the same messages");
+  assert.match(run(THREAD, ["inbox"], { CCIM_HOST: "codex" }).stdout, /held back/);
+  run(THREAD, ["focus", "off"], { CCIM_HOST: "codex" });
+});
+
+test("a session that joined by itself and was not seen for long leaves; one joined by hand stays", async () => {
+  const old = Date.now() - 30 * 86400000;
+  for (const sid of ["0a1b2c3d-thread", "carol"]) {
+    const s = state(sid);
+    writeFileSync(join(HOME, "sessions", `${sid}.json`), JSON.stringify({ ...s, seenAt: old, inbox: null }));
+  }
+  assert.ok(await until(() => !existsSync(join(HOME, "sessions", "0a1b2c3d-thread.json")), 10000), "auto-joined and idle: removed");
+  assert.match(run("bob", ["send", "team-a/codex-0a1b2c3d", "x"]).stderr, /no "codex-0a1b2c3d"/);
+  assert.ok(existsSync(join(HOME, "sessions", "carol.json")), "joined by hand: kept");
+});

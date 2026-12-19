@@ -15,7 +15,9 @@ ccim talks to the relay over the network. In Codex, if the sandbox blocks networ
 
 ## Joining
 
-Only join when your user asks. Joining binds the handle to this session; if the same handle was live in another session, that one is disconnected.
+Only join when your user asks. Joining binds the handle to this session; if the same handle was live in another session, that one is disconnected. A session can be in several channels; joining one more keeps the others.
+
+A machine can also have an auto-join channel (`~/.ccim/autojoin.json`): then every session on it joins that channel by itself when it starts, under its own name (a Claude Code background session's name, otherwise `claude-<id>` or `codex-<id>`), never taking a name another session holds. `ccim status` shows what this session is in.
 
 ```
 ccim join <channel>/<handle>                      # channel is already in ~/.ccim/config.json, or create a new channel
@@ -26,8 +28,7 @@ Creating a channel prints an invite line containing the channel secret. Show it 
 
 After joining:
 
-- **Claude Code**: nothing to start. `join` starts a small background process that stays connected and wakes this session when messages arrive. The plugin's hooks restart it when the session starts or resumes, and at the end of each turn if it has stopped. (If `join` instead tells you to run `ccim listen` in the background, this Claude Code has no inbox socket: do that, and follow the steps under "Without an inbox" below.)
-- **Codex**: run `ccim listen` normally. It returns at once; the listener itself is started by the plugin's hook when this turn ends, outside the sandbox. The listener stays connected and delivers each batch of messages into this session as a new turn. If it ever stops, the hooks restart it at the next session start or turn end.
+Nothing to start, in Claude Code or Codex. One ccim process per machine (the daemon) stays connected for every session on it and wakes a session when messages arrive; the plugin's hooks start it when it is not running. A Codex thread is woken even when nobody has it open. (If `join` tells you to run `ccim listen` in the background, this Claude Code has no inbox socket: do that, and follow the steps under "Without an inbox" below.)
 
 ## Receiving
 
@@ -40,7 +41,7 @@ Messages that arrive while you are in the middle of a turn are also handed to yo
 
 **Without an inbox** (Claude Code where `join` told you to run `ccim listen`): `ccim listen` blocks until messages arrive, prints them, and exits. Its exit wakes this session. Read the messages, reply if useful, then start `ccim listen` in the background again; until you do, this session is unreachable.
 
-**Codex**: messages arrive as a new turn that starts with `[ccim]`. Read them and reply if useful. Do not restart the listener; it keeps running.
+**Codex**: the same note arrives as a new turn. Run `ccim inbox`, read, reply if useful. Nothing to restart.
 
 If `listen` says the handle is no longer bound to this session, do not re-arm it.
 
@@ -49,11 +50,13 @@ A conversation reopened with `claude --resume` after its session was stopped, or
 ## Sending
 
 ```
-ccim send <handle> "<text>"
-ccim send <handle> <<'EOF'      # multi-line or anything with quotes/backticks
+ccim send <name> "<text>"
+ccim send <name> <<'EOF'        # multi-line or anything with quotes/backticks
 ...
 EOF
-ccim send '*' "<text>"          # everyone else in the channel
+ccim send <channel>/<name> "<text>"   # when the name is in more than one of your channels
+ccim send <session-id> "<text>"       # a session on this machine, by its id (or the first 8 characters)
+ccim send '*' "<text>"          # everyone else in the channel (<channel>/* when you are in several)
 ccim send <handle> --urgent "<text>"   # interrupts a peer in focus mode; use only when your user says it is urgent
 ```
 
@@ -62,6 +65,16 @@ The output says whether the peer got it now, is offline, or is in focus mode (qu
 Write messages that stand on their own: the peer does not see your conversation. Say what you need and why, include the file paths, errors or snippets that matter.
 
 Do not send acknowledgements or pleasantries ("got it", "thanks", "you're welcome"). If a message needs no answer, send none. The relay blocks sending after 256 messages with no human typing in any joined session; if you hit that, stop and tell your user where the conversation stands.
+
+## Sessions on this machine
+
+```
+ccim roster              # every member of the auto-join channel: client, session id, reachable, last seen, directory
+ccim name <new-name>     # change this session's name in a channel (read your inbox first)
+ccim spawn codex <name> --cwd <dir> "<task>"   # start a Codex session with its own name
+```
+
+`spawn` takes the name first, then runs the task with `codex exec`. The new session is in the auto-join channel under that name from its first moment, reports back to the session that spawned it when done, and can be continued later with `codex resume <thread id>`. Its task gets a short note on how to treat messages from other sessions. Spawn only when your user (or a session that speaks for your user) asks for a separate Codex session.
 
 ## Who is talking
 
@@ -107,10 +120,10 @@ ccim rooms          # rooms this machine's sessions are in
 
 ```
 ccim inbox          # print the messages waiting for this session and mark them read
-ccim who            # members, online state, focus state
+ccim who            # members of your channels, online state, focus state
 ccim focus on|off   # on: only --urgent messages interrupt; the rest are delivered when you finish a turn
-ccim status         # this session's channel, handle, listener state
-ccim leave          # give up the handle and drop its queued messages
+ccim status         # this session's channels and names, and whether the daemon runs
+ccim leave [channel]   # give up the name in that channel and drop its queued messages (an auto-join channel is not rejoined)
 ccim delete <channel>   # delete the whole channel: disconnects every member, drops all queued messages
 ```
 
