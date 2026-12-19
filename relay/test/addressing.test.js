@@ -82,6 +82,7 @@ const base = {
   CLAUDE_CODE_MESSAGING_SOCKET: "",
   CLAUDE_CODE_MESSAGING_TOKEN: "",
   CLAUDE_CODE_SESSION_ID: "",
+  CLAUDECODE: "",
   CODEX_THREAD_ID: "",
   CODEX_SANDBOX: "",
   CCIM_SPAWN: "",
@@ -164,6 +165,12 @@ test("auto-join: a session joins the channel by itself under its own name, never
   run("bob", ["send", "team-a/erin-task", "welcome"]);
   assert.ok(await until(() => erin.posts.length === 1), "erin woken");
   assert.match(run("erin-1", ["inbox"]).stdout, /welcome/);
+});
+
+test("a Codex started from inside a Claude Code session is its tool and does not join by itself", async () => {
+  const id = "01a28f01-4501-75b3-bffd-9ff6a6404d17";
+  hook(id, "start", { CCIM_HOST: "codex", CLAUDE_CODE_SESSION_ID: "the-claude-session-that-asked-for-a-review" });
+  assert.ok(!existsSync(join(HOME, "sessions", `${id}.json`)), "no binding, no file");
 });
 
 test("leaving the auto-join channel sticks", async () => {

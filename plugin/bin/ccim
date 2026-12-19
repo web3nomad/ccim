@@ -489,7 +489,14 @@ function nativeName(host, sid) {
   return claudeAgents().find((a) => a.sessionId === sid)?.name;
 }
 
-const isSubagentThread = (sid) => /subagent/.test(codexThreads([sid]).get(sid)?.source || "");
+// Codex threads that are a tool of something else, not a session of their own: subagents (reviews, helpers),
+// one-off `codex exec` runs, and any Codex started from inside a Claude Code session (a review a Claude Code session
+// asked Codex for carries that session's id in its environment). `ccim spawn` gives its threads a clean environment
+// and their name up front, so they are not affected.
+function isHelperThread(sid) {
+  if (process.env.CLAUDE_CODE_SESSION_ID || process.env.CLAUDECODE) return true;
+  return /subagent|^exec$/.test(codexThreads([sid]).get(sid)?.source || "");
+}
 
 function autoConfig() {
   const a = readJson(AUTOJOIN, null);
@@ -500,7 +507,7 @@ function autoConfig() {
 async function autoJoin(sid, s) {
   const auto = autoConfig();
   if (!auto || s.autoOff || s.bindings[auto.channel]) return;
-  if (s.host === "codex" && isSubagentThread(sid)) return;
+  if (s.host === "codex" && isHelperThread(sid)) return;
   const config = loadConfig();
   const secret = config.channels[auto.channel]?.secret;
   if (!secret) return;
