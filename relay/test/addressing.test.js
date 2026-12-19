@@ -192,6 +192,44 @@ test("a Claude Code session reopened under a new id takes over the state of its 
   assert.match(run(ERIN9, ["inbox"]).stdout, /after restart/);
 });
 
+test("a session resumed under a new id takes back a name an older ccim joined it under, even after auto-join gave it another", async () => {
+  // dana: joined team-a by hand with an older ccim, so its file has no session name and only the legacy fields.
+  const dana = run("dana-old", ["join", "team-a/dana", "--secret", SECRET_A]);
+  assert.equal(dana.status, 0, dana.stderr);
+  const st = state("dana-old");
+  const b = st.bindings["team-a"];
+  writeFileSync(join(HOME, "sessions", "dana-old.json"), JSON.stringify({ relay: b.relay, channel: "team-a", handle: b.handle, token: b.token, host: "claude", wake: { socket: join(work, "gone.sock"), pid: 1 } }));
+  const sent = run("bob", ["send", "team-a/dana", "while dana was away"]);
+  assert.match(sent.stdout, /queued/, sent.stdout + sent.stderr);
+  // `claude --bg -n dana --resume`: a new session id, the old one no longer listed, already auto-joined with a suffix.
+  const DANA = "d4d4d4d4-0000-4000-8000-00000000da4a";
+  const agentsBefore = readFileSync(AGENTS, "utf8");
+  writeFileSync(AGENTS, JSON.stringify([...JSON.parse(agentsBefore), { sessionId: DANA, name: "dana", state: "working" }]));
+  const box = fakeInbox("dana-new");
+  const config = JSON.parse(readFileSync(join(HOME, "config.json"), "utf8"));
+  const suffixed = await fetch(`${BASE}/c/team-a/join`, { method: "POST", headers: { "content-type": "application/json", "x-ccim-secret": config.channels["team-a"].secret }, body: JSON.stringify({ handle: "dana-da4a", ifAbsent: true }) }).then((r) => r.json());
+  writeFileSync(join(HOME, "sessions", `${DANA}.json`), JSON.stringify({ v: 2, host: "claude", name: "dana", bindings: { "team-a": { relay: BASE, handle: "dana-da4a", token: suffixed.token, auto: true } } }));
+  const start = hook(DANA, "start", { CLAUDE_CODE_MESSAGING_SOCKET: box.path, CLAUDE_CODE_MESSAGING_TOKEN: "t" });
+  assert.match(start.stdout, /channel "team-a" as "dana"/);
+  assert.ok(!existsSync(join(HOME, "sessions", "dana-old.json")), "the old file is gone");
+  assert.doesNotMatch(run("bob", ["who"]).stdout, /dana-da4a/, "the suffixed name was given up");
+  // The message queued for the old session is handed to the new one.
+  assert.ok(await until(() => box.posts.length >= 1), "woken for the queued message");
+  assert.match(run(DANA, ["inbox"]).stdout, /while dana was away/);
+  writeFileSync(AGENTS, agentsBefore);
+});
+
+test("a session still running keeps its name; a new session of the same name does not take it", async () => {
+  const live = fakeInbox("fred-live");
+  const agentsBefore = readFileSync(AGENTS, "utf8");
+  writeFileSync(AGENTS, JSON.stringify([...JSON.parse(agentsBefore), { sessionId: "fred-1", name: "fred" }, { sessionId: "fred-2", name: "fred" }]));
+  hook("fred-1", "start", { CLAUDE_CODE_MESSAGING_SOCKET: live.path, CLAUDE_CODE_MESSAGING_TOKEN: "t" });
+  hook("fred-2", "start", { CLAUDE_CODE_MESSAGING_SOCKET: fakeInbox("fred-2").path, CLAUDE_CODE_MESSAGING_TOKEN: "t" });
+  assert.ok(existsSync(join(HOME, "sessions", "fred-1.json")), "fred-1 kept");
+  assert.notEqual(state("fred-2").bindings["team-a"]?.handle, state("fred-1").bindings["team-a"]?.handle);
+  writeFileSync(AGENTS, agentsBefore);
+});
+
 test("roster: every member of the auto-join channel, with client, id and reachability", async () => {
   const rows = JSON.parse(run("bob", ["roster", "--json"]).stdout);
   const erin = rows.find((r) => r.handle === "erin-task");

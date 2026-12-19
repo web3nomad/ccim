@@ -588,18 +588,38 @@ function claimSpawn(sid) {
 
 // A Claude Code session reopened after a restart comes back under a new session id with the same name. It takes over
 // the state of the old id, as long as that one is not live.
-async function adoptByName(sid, host) {
-  if (host !== "claude") return null;
+// A Claude Code session reopened under a new id (a restart, `claude --bg --resume`, a move to another directory)
+// keeps its name. It takes over what earlier sessions of that name held, once they no longer run: their names in
+// each channel, their queued messages (the relay hands them over when the daemon reconnects under the name) and
+// their rooms. A name it got by itself in the meantime (auto-join with a suffix) gives way to the earlier one.
+//
+// An earlier session is known by its name: the one recorded in its file, else the one `claude agents` still lists
+// for its id, else (files written before names were recorded) a channel name that is the session name itself.
+async function adoptByName(sid, host, s) {
+  if (host !== "claude") return s;
   const name = nativeName(host, sid);
-  if (!name) return null;
-  for (const [old, s] of allSessions()) {
-    if (old === sid || s.host !== "claude" || s.name !== name) continue;
-    if (await socketAlive(s.inbox?.socket)) continue;
-    fs.renameSync(sessionFile(old), sessionFile(sid));
-    if (fs.existsSync(roomsFile(old))) fs.renameSync(roomsFile(old), roomsFile(sid));
-    return loadSession(sid);
+  if (!name) return s;
+  const agents = new Map(claudeAgents().map((a) => [a.sessionId, a]));
+  for (const [old, o] of allSessions()) {
+    if (old === sid || o.host !== "claude") continue;
+    const oldName = o.name || agents.get(old)?.name;
+    if (oldName ? oldName !== name : !bindingsOf(o).some((b) => b.handle === slug(name))) continue;
+    // Still running: a live inbox socket (ccim 0.7 and later) or a live Claude Code socket an older ccim waits on.
+    if ((await socketAlive(o.inbox?.socket)) || (await socketAlive(o.wake?.socket))) continue;
+    s ||= newSession(host);
+    for (const [channel, b] of Object.entries(o.bindings)) {
+      const mine = s.bindings[channel];
+      if (mine && !mine.auto) continue;
+      if (mine && mine.handle !== b.handle) await api(bindingApi(mine, channel), "POST", "leave", null, 5000).catch(() => {});
+      s.bindings[channel] = b;
+    }
+    s.autoOff ||= o.autoOff;
+    s.legacy = [...(s.legacy || []), ...(o.legacy || [])];
+    if (fs.existsSync(roomsFile(old)) && !fs.existsSync(roomsFile(sid))) fs.renameSync(roomsFile(old), roomsFile(sid));
+    fs.rmSync(sessionFile(old), { force: true });
+    fs.rmSync(bindingsFile(old), { force: true });
   }
-  return null;
+  return s;
 }
 
 async function roster() {
@@ -1035,7 +1055,8 @@ const commands = {
     let s = loadSession(sid);
 
     if (event === "start") {
-      s ||= claimSpawn(sid) || (await adoptByName(sid, me.host));
+      s ||= claimSpawn(sid);
+      s = await adoptByName(sid, me.host, s);
       const rooms = loadRooms(sid).memberships.length;
       // A session ccim knows nothing about gets a file only when it joins something.
       if (!s && !rooms && !autoConfig()) return;
