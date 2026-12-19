@@ -208,7 +208,9 @@ test("a session resumed under a new id takes back a name an older ccim joined it
   const box = fakeInbox("dana-new");
   const config = JSON.parse(readFileSync(join(HOME, "config.json"), "utf8"));
   const suffixed = await fetch(`${BASE}/c/team-a/join`, { method: "POST", headers: { "content-type": "application/json", "x-ccim-secret": config.channels["team-a"].secret }, body: JSON.stringify({ handle: "dana-da4a", ifAbsent: true }) }).then((r) => r.json());
-  writeFileSync(join(HOME, "sessions", `${DANA}.json`), JSON.stringify({ v: 2, host: "claude", name: "dana", bindings: { "team-a": { relay: BASE, handle: "dana-da4a", token: suffixed.token, auto: true } } }));
+  // The new session is already running and the daemon already listens for it under the suffixed name.
+  writeFileSync(join(HOME, "sessions", `${DANA}.json`), JSON.stringify({ v: 2, host: "claude", name: "dana", inbox: { socket: box.path, token: "t" }, seenAt: Date.now(), bindings: { "team-a": { relay: BASE, handle: "dana-da4a", token: suffixed.token, auto: true } } }));
+  assert.ok(await until(() => /dana-da4a online/.test(run("bob", ["who"]).stdout)), "listening under the suffixed name");
   const start = hook(DANA, "start", { CLAUDE_CODE_MESSAGING_SOCKET: box.path, CLAUDE_CODE_MESSAGING_TOKEN: "t" });
   assert.match(start.stdout, /channel "team-a" as "dana"/);
   assert.ok(!existsSync(join(HOME, "sessions", "dana-old.json")), "the old file is gone");
@@ -253,7 +255,26 @@ test("rename: the new name is taken, the old one is gone; unread messages block 
   assert.match(run(ERIN9, ["name", "bob"]).stderr, /"bob" is taken/);
   assert.match(run(ERIN9, ["name", "erin"]).stdout, /now "erin" in channel "team-a" \(was "erin-task"\)/);
   assert.match(run("bob", ["send", "team-a/erin-task", "x"]).stderr, /no "erin-task"/);
-  assert.match(run("bob", ["send", "team-a/erin", "hello erin"]).stdout, /-> team-a\/erin/);
+  // The daemon listens under the new name: the message wakes the session.
+  const back = sockets.find((s) => s.path.endsWith("erin-back.sock"));
+  const before = back.posts.length;
+  assert.ok(await until(() => /erin online/.test(run("bob", ["who"]).stdout)), "listening under the new name");
+  assert.match(run("bob", ["send", "team-a/erin", "hello erin"]).stdout, /-> team-a\/erin: delivered/);
+  assert.ok(await until(() => back.posts.length > before), "woken under the new name");
+  run(ERIN9, ["inbox"]);
+});
+
+test("a binding changed in the session file gets its own connection, even when the old one was never closed", async () => {
+  // The relay keeps erin's old connection open (no leave); the file now holds a different binding for team-a.
+  const config = JSON.parse(readFileSync(join(HOME, "config.json"), "utf8"));
+  const j = await fetch(`${BASE}/c/team-a/join`, { method: "POST", headers: { "content-type": "application/json", "x-ccim-secret": config.channels["team-a"].secret }, body: JSON.stringify({ handle: "erin-next", ifAbsent: true }) }).then((r) => r.json());
+  const s = state(ERIN9);
+  writeFileSync(join(HOME, "sessions", `${ERIN9}.json`), JSON.stringify({ ...s, bindings: { ...s.bindings, "team-a": { relay: BASE, handle: "erin-next", token: j.token } } }));
+  assert.ok(await until(() => /erin-next online/.test(run("bob", ["who"]).stdout)), "the daemon listens for the new binding");
+  const back = sockets.find((x) => x.path.endsWith("erin-back.sock"));
+  const before = back.posts.length;
+  run("bob", ["send", "team-a/erin-next", "to the new binding"]);
+  assert.ok(await until(() => back.posts.length > before), "woken");
   run(ERIN9, ["inbox"]);
 });
 

@@ -20,6 +20,7 @@ const BATCH_MS = 2000;
 const RETRY_MS = (process.env.CCIM_RETRY_MS || process.env.CCIM_ROOM_RETRY_MS || "2000,10000,30000,60000,120000,300000").split(",").map(Number);
 // The daemon looks at the session files this often.
 const SCAN_MS = Number(process.env.CCIM_SCAN_MS || 2000);
+const PING_MS = Number(process.env.CCIM_PING_MS || 30000);
 // A Codex thread that ran nothing for this long is not kept connected (it stays a member; messages wait for it).
 const CODEX_IDLE_MS = Number(process.env.CCIM_CODEX_IDLE_MS || 7 * 86400000);
 const NAME = /^[a-z0-9][a-z0-9_-]{0,31}$/;
@@ -216,6 +217,16 @@ function logEvent(e) {
   } catch {}
 }
 
+// log/daemon.jsonl: the daemon's connections opening and closing, with close codes. No tokens, no message text.
+const DAEMON_LOG = path.join(HOME, "log", "daemon.jsonl");
+function daemonLog(e) {
+  try {
+    fs.mkdirSync(path.dirname(DAEMON_LOG), { recursive: true, mode: 0o700 });
+    if (fs.existsSync(DAEMON_LOG) && fs.statSync(DAEMON_LOG).size > 2 * 1024 * 1024) fs.renameSync(DAEMON_LOG, `${DAEMON_LOG}.1`);
+    fs.appendFileSync(DAEMON_LOG, JSON.stringify({ ts: Date.now(), ...e }) + "\n", { mode: 0o600 });
+  } catch {}
+}
+
 // ---- Waking a session ---------------------------------------------------------------------------------------------
 // Only a fixed notice goes into a session, never message text: Claude Code frames anything posted to its inbox as a
 // request from one of the user's own sessions, and Codex runs a queued message as if the user typed it. A peer's words
@@ -377,18 +388,28 @@ async function runDaemon() {
     chains.set(key, next);
   };
 
-  const channelWatcher = (sid, channel) => {
-    const key = `c:${sid}:${channel}`;
+  // One connection per binding: a binding that changes (taken over by name, renamed, joined again) is a new
+  // binding, so the scan stops this watcher and starts one for the new binding.
+  const channelWatcher = (sid, channel, key, b) => {
     let stopped = false, ws;
     (async () => {
       for (let backoff = 1000; !stopped; backoff = Math.min(backoff * 2, 30000)) {
-        const b = loadSession(sid)?.bindings?.[channel];
-        if (!b) break;
+        if (loadSession(sid)?.bindings?.[channel]?.token !== b.token) break;
         const outcome = await new Promise((resolve) => {
           ws = new WebSocket(`${b.relay.replace(/^http/, "ws")}/c/${channel}/listen`, ["ccim", b.token]);
           let wasOpen = false, ping, flush, top = 0, ids = [], froms = new Set();
-          ws.onopen = () => { wasOpen = true; ping = setInterval(() => ws.send("ping"), 30000); };
+          // A connection that stops answering pings is dead even if no close ever arrives: drop it and reconnect.
+          let lastPong = Date.now();
+          ws.onopen = () => {
+            wasOpen = true;
+            daemonLog({ ev: "open", channel, handle: b.handle, session: sid });
+            ping = setInterval(() => {
+              if (Date.now() - lastPong > 2.5 * PING_MS) { clearInterval(ping); try { ws.close(); } catch {} return resolve({ code: 1006, wasOpen, silent: true }); }
+              try { ws.send("ping"); } catch {}
+            }, PING_MS);
+          };
           ws.onmessage = ({ data }) => {
+            lastPong = Date.now();
             if (data === "pong") return;
             let msg;
             try { msg = JSON.parse(data); } catch { return; }
@@ -411,6 +432,7 @@ async function runDaemon() {
           ws.onerror = () => {};
           ws.onclose = ({ code }) => { clearInterval(ping); resolve({ code, wasOpen }); };
         });
+        daemonLog({ ev: "closed", channel, handle: b.handle, session: sid, code: outcome.code, wasOpen: outcome.wasOpen, stopped });
         if (stopped) break;
         // 4001: the handle was taken over or left; 4003: the channel was deleted. Either way the binding is gone.
         if (outcome.code === 4001 || outcome.code === 4003) {
@@ -422,9 +444,10 @@ async function runDaemon() {
         if (outcome.wasOpen) backoff = 1000;
         await sleep(outcome.code === 4002 ? 5000 : backoff);
       }
-      watchers.delete(key);
+      if (watchers.get(key)?.id === id) watchers.delete(key);
     })();
-    return { stop: () => { stopped = true; try { ws?.close(1000); } catch {} } };
+    const id = Symbol(key);
+    return { id, stop: () => { stopped = true; try { ws?.close(1000); } catch {} } };
   };
 
   const roomWatcher = (sid, m) => {
@@ -454,6 +477,7 @@ async function runDaemon() {
           ws.onerror = () => {};
           ws.onclose = ({ code }) => { clearInterval(ping); resolve({ code, wasOpen }); };
         });
+        daemonLog({ ev: "closed", channel, handle: b.handle, session: sid, code: outcome.code, wasOpen: outcome.wasOpen, stopped });
         if (stopped) break;
         if (outcome.code === 4001 || outcome.code === 4003) {
           dropMembership((x) => roomKey(x) === roomKey(m), sid);
@@ -486,7 +510,10 @@ async function runDaemon() {
         }
         continue;
       }
-      for (const channel of Object.keys(s.bindings)) want.set(`c:${sid}:${channel}`, () => channelWatcher(sid, channel));
+      for (const [channel, b] of Object.entries(s.bindings)) {
+        const key = `c:${sid}:${channel}:${crypto.createHash("sha256").update(String(b.token)).digest("hex").slice(0, 12)}`;
+        want.set(key, () => channelWatcher(sid, channel, key, b));
+      }
     }
     for (const m of allMemberships()) {
       const s = hosts.get(m.session);

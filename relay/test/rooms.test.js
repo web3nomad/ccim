@@ -51,6 +51,7 @@ after(() => {
     const pid = existsSync(f) && JSON.parse(readFileSync(f, "utf8")).wake?.pid;
     if (pid) try { process.kill(pid); } catch {}
   }
+  spawnSync(process.execPath, [CLI, "daemon", "stop"], { env: env("alice-session"), encoding: "utf8" });
   inbox.server.close();
   relay?.kill();
   rmSync(work, { recursive: true, force: true });

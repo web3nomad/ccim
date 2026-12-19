@@ -5,7 +5,7 @@
     {
       "name": "ccim",
       "description": "Let this agent session exchange messages with Claude Code and Codex sessions on other machines.",
-      "version": "0.8.1",
+      "version": "0.8.2",
       "source": "./plugin"
     }
   ]
