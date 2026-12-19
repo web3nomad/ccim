@@ -38,6 +38,10 @@ const die = (msg) => { console.error(`[ccim] ${msg}`); process.exit(1); };
 const alive = (pid) => { try { return !!pid && (process.kill(pid, 0), true); } catch { return false; } };
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const flag = (args, name) => (args.includes(name) ? args[args.indexOf(name) + 1] : undefined);
+// Codex thread ids are UUIDv7: the first characters are a timestamp that threads started close together share, so
+// their short form is the random end. Claude Code ids are random throughout; their short form is the start, as
+// `claude agents` shows it.
+const shortId = (host, sid) => (host === "codex" ? String(sid).replace(/-/g, "").slice(-8) : String(sid).slice(0, 8));
 const slug = (s) => String(s || "").toLowerCase().normalize("NFKD").replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 32).replace(/-+$/, "");
 const loadConfig = () => ({ channels: {}, ...readJson(CONFIG, {}) });
 const relayOf = (config) => (process.env.CCIM_RELAY || config.relay || DEFAULT_RELAY).replace(/\/$/, "");
@@ -501,8 +505,8 @@ async function autoJoin(sid, s) {
   const secret = config.channels[auto.channel]?.secret;
   if (!secret) return;
   const relay = relayOf(config);
-  const base = slug(s.name) || `${s.host}-${sid.slice(0, 8)}`;
-  for (const handle of [base, `${base.slice(0, 27)}-${sid.slice(0, 4)}`]) {
+  const base = slug(s.name) || `${s.host}-${shortId(s.host, sid)}`;
+  for (const handle of [base, `${base.slice(0, 27)}-${String(sid).replace(/-/g, "").slice(-4)}`]) {
     const res = await api({ relay, channel: auto.channel, secret }, "POST", "join", { handle, ifAbsent: true, mustExist: true }, 4000).catch(() => null);
     if (res?.status === 200) {
       s.bindings[auto.channel] = { relay, handle, token: res.token, auto: true };
@@ -591,12 +595,11 @@ async function resolveTarget(s, to) {
     if (list.length === 1) return { b: list[0], handle: "*" };
     die(`this session is in several channels; say which: ${list.map((x) => `${x.channel}/*`).join(", ")}`);
   }
-  // A session id (Claude Code and Codex both use UUIDs), or its first 8 characters.
+  // A session on this machine by its id or its short id (as the roster shows it).
   if (/^[0-9a-f]{8}(-[0-9a-f-]*)?$/.test(to)) {
-    for (const [sid, other] of allSessions()) {
-      if (!sid.startsWith(to)) continue;
-      for (const b of list) if (other.bindings[b.channel]) return { b, handle: other.bindings[b.channel].handle };
-    }
+    const found = allSessions().filter(([sid, other]) => sid === to || shortId(other.host, sid) === to);
+    if (found.length > 1) die(`"${to}" matches several sessions on this machine; use the full id`);
+    for (const [, other] of found) for (const b of list) if (other.bindings[b.channel]) return { b, handle: other.bindings[b.channel].handle };
   }
   if (list.length === 1) return { b: list[0], handle: to };
   const members = {};
@@ -747,7 +750,7 @@ const commands = {
     if (!rows.length) return console.log("[ccim] no channel on this machine to list.");
     const ago = (t) => (!t ? "-" : Date.now() - t < 60000 ? "now" : Date.now() - t < 3600000 ? `${Math.round((Date.now() - t) / 60000)}m ago` : Date.now() - t < 86400000 ? `${Math.round((Date.now() - t) / 3600000)}h ago` : `${Math.round((Date.now() - t) / 86400000)}d ago`);
     for (const r of rows) {
-      console.log([`${r.channel}/${r.handle}`, r.client, r.id ? r.id.slice(0, 8) : "-", r.reachable + (r.focus ? " focus" : ""), `seen ${ago(r.seenAt)}`, r.state || "", r.name && slug(r.name) !== r.handle ? `"${r.name}"` : "", r.cwd || ""].filter(Boolean).join("  "));
+      console.log([`${r.channel}/${r.handle}`, r.client, r.id ? shortId(r.client, r.id) : "-", r.reachable + (r.focus ? " focus" : ""), `seen ${ago(r.seenAt)}`, r.state || "", r.name && slug(r.name) !== r.handle ? `"${r.name}"` : "", r.cwd || ""].filter(Boolean).join("  "));
     }
   },
 
@@ -906,10 +909,11 @@ const commands = {
   // Claude Code and Codex hooks. They must never get in the user's way: any failure exits 0 silently.
   async hook([event]) {
     const input = readJson(0, {});
-    const env = self();
-    const sid = input.session_id || env.id;
+    const sid = input.session_id || self().id;
     if (!sid) return;
-    const me = { id: sid, host: process.env.CCIM_HOST || loadSession(sid)?.host || env.host };
+    // Codex puts no thread id in a hook's environment, so the environment cannot say which client runs the hook;
+    // the hook's parent process can.
+    const me = { id: sid, host: process.env.CCIM_HOST || nearestClient() || loadSession(sid)?.host || self().host };
     selfCache = me;
     let s = loadSession(sid);
 

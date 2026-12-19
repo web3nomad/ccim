@@ -28,6 +28,10 @@ const FAKE_CODEX = join(work, "codex");
 const CODEX_LOG = join(work, "codex.log");
 const THREAD = randomUUID();
 const ERIN9 = "e9e9e9e9-0000-4000-8000-000000000009";
+// Two Codex threads started in the same moment: UUIDv7 ids with the same timestamp prefix.
+const V7A = "01a28eff-3b2e-7d22-877f-2e121cbc1729";
+const V7B = "01a28eff-3b2e-7aaa-8bbb-0000feed0042";
+const codexName = (id) => `codex-${id.replace(/-/g, "").slice(-8)}`;
 
 let relay, relayLog = "";
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -140,10 +144,17 @@ test("auto-join: a session joins the channel by itself under its own name, never
   assert.match(start.stdout, /joined to channel "team-a" as "erin-task"/);
   const erin2 = fakeInbox("erin2");
   hook("erin-2", "start", { CLAUDE_CODE_MESSAGING_SOCKET: `uds:${erin2.path}` });
-  assert.equal(state("erin-2").bindings["team-a"].handle, "erin-task-erin", "same name: the second gets a suffix");
+  assert.equal(state("erin-2").bindings["team-a"].handle, "erin-task-rin2", "same name: the second gets a suffix");
   // A Codex thread without a usable name gets one from its id.
-  hook("0a1b2c3d-thread", "start", { CCIM_HOST: "codex" });
-  assert.equal(state("0a1b2c3d-thread").bindings["team-a"].handle, "codex-0a1b2c3d");
+  hook(V7A, "start", { CCIM_HOST: "codex" });
+  assert.equal(state(V7A).bindings["team-a"].handle, codexName(V7A));
+  // The hook of a Codex thread has no thread id in its environment: its parent process says it is Codex.
+  const ps = join(work, "ps-hook.txt");
+  writeFileSync(ps, "300 200 /bin/sh\n200 100 codex\n100 1 /sbin/launchd\n");
+  const r = spawnSync(process.execPath, [CLI, "hook", "start"], { env: { ...base, CCIM_FAKE_PS: ps, CCIM_FAKE_PID: "300" }, input: JSON.stringify({ session_id: V7B, cwd: "/work/v7b" }), encoding: "utf8" });
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(state(V7B).host, "codex");
+  assert.equal(state(V7B).bindings["team-a"].handle, codexName(V7B), "same timestamp prefix, different name");
   // A session in no channel and with auto-join off leaves no file behind.
   writeFileSync(join(HOME, "autojoin.json"), JSON.stringify({ channel: "team-a", enabled: false }));
   hook("frank", "start", {});
@@ -183,7 +194,7 @@ test("roster: every member of the auto-join channel, with client, id and reachab
   assert.equal(erin.state, "working");
   assert.ok(["online", "offline"].includes(erin.reachable));
   assert.ok(rows.every((r) => r.channel === "team-a"), "only the auto-join channel");
-  assert.equal(rows.find((r) => r.handle === "codex-0a1b2c3d").client, "codex");
+  assert.equal(rows.find((r) => r.handle === codexName(V7A)).client, "codex");
   assert.match(run("bob", ["who", "--all"]).stdout, /team-a\/erin-task {2}claude {2}e9e9e9e9/);
   // Reaching a local session by its id.
   assert.match(run("bob", ["send", "e9e9e9e9", "by id"]).stdout, /-> team-a\/erin-task/);
@@ -254,11 +265,11 @@ test("a Codex turn end announces focus-held messages once, never in a loop", asy
 
 test("a session that joined by itself and was not seen for long leaves; one joined by hand stays", async () => {
   const old = Date.now() - 30 * 86400000;
-  for (const sid of ["0a1b2c3d-thread", "carol"]) {
+  for (const sid of [V7A, "carol"]) {
     const s = state(sid);
     writeFileSync(join(HOME, "sessions", `${sid}.json`), JSON.stringify({ ...s, seenAt: old, inbox: null }));
   }
-  assert.ok(await until(() => !existsSync(join(HOME, "sessions", "0a1b2c3d-thread.json")), 10000), "auto-joined and idle: removed");
-  assert.match(run("bob", ["send", "team-a/codex-0a1b2c3d", "x"]).stderr, /no "codex-0a1b2c3d"/);
+  assert.ok(await until(() => !existsSync(join(HOME, "sessions", `${V7A}.json`)), 10000), "auto-joined and idle: removed");
+  assert.match(run("bob", ["send", `team-a/${codexName(V7A)}`, "x"]).stderr, /no "codex-/);
   assert.ok(existsSync(join(HOME, "sessions", "carol.json")), "joined by hand: kept");
 });
