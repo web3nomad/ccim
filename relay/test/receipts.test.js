@@ -142,6 +142,7 @@ test("the local record: ids, names, states and times; never message text; mode 6
   const sent = all.find((e) => e.ev === "sent");
   assert.deepEqual(Object.keys(sent).sort(), ["channel", "delivery", "ev", "from", "id", "to", "ts"]);
   assert.match(run("bob", ["log"]).stdout, /team {2}#\d+ {2}sent {2}bob -> alice/);
+  assert.match(run("bob", ["log"]).stdout, /received {2}bob -> alice/);
 });
 
 test("invite: single use, the joining machine never sees the secret, its sessions join under free names only", async () => {

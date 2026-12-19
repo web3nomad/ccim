@@ -386,7 +386,7 @@ async function runDaemon() {
         if (!b) break;
         const outcome = await new Promise((resolve) => {
           ws = new WebSocket(`${b.relay.replace(/^http/, "ws")}/c/${channel}/listen`, ["ccim", b.token]);
-          let wasOpen = false, ping, flush, top = 0, ids = [];
+          let wasOpen = false, ping, flush, top = 0, ids = [], froms = new Set();
           ws.onopen = () => { wasOpen = true; ping = setInterval(() => ws.send("ping"), 30000); };
           ws.onmessage = ({ data }) => {
             if (data === "pong") return;
@@ -395,14 +395,16 @@ async function runDaemon() {
             if (msg.type !== "msg") return;
             top = Math.max(top, msg.id);
             ids.push(msg.id);
+            froms.add(msg.from);
             flush ||= setTimeout(() => {
               flush = undefined;
-              const batch = ids;
+              const batch = ids, from = [...froms];
               ids = [];
+              froms = new Set();
               // Tells the sender's side (receipts) and this machine's record how the wake ended.
               deliver(sid, key, top, WAKE_TEXT(channel, b.handle), null, (state, reason) => {
                 api(bindingApi(b, channel), "POST", "receipt", { ids: batch, state, reason }, 5000).catch(() => {});
-                logEvent({ ev: state, channel, ids: batch, to: { session: sid, handle: b.handle }, ...(reason && { reason }) });
+                logEvent({ ev: state, channel, ids: batch, from, to: { session: sid, handle: b.handle }, ...(reason && { reason }) });
               });
             }, BATCH_MS);
           };
