@@ -203,6 +203,32 @@ test("a Codex thread ccim's hooks never saw is woken while Codex records it as a
   assert.ok(await until(async () => (await track("bob", id))[0]?.state === "received"), "woken through codex queue");
 });
 
+test("inbox --peek leaves messages unread; what a session read can be shown again", async () => {
+  const id = idOf(run("bob", ["send", "alice", "remember this"]).stdout);
+  const peek = run("alice", ["inbox", "--peek"]).stdout;
+  assert.match(peek, /left unread \(--peek\)[\s\S]*remember this/);
+  assert.match(run("alice", ["inbox", "--peek"]).stdout, /remember this/, "still unread");
+  assert.notEqual((await track("bob", id))[0].state, "read");
+  assert.match(run("alice", ["inbox"]).stdout, /remember this/);
+  assert.match(run("alice", ["inbox"]).stdout, /no new messages/);
+  assert.equal((await track("bob", id))[0].state, "read");
+
+  // Read, gone from the relay, but kept here.
+  const again = run("alice", ["show", String(id)]).stdout;
+  assert.match(again, /you already read in channel "team", shown again[\s\S]*from bob[\s\S]*remember this/);
+  assert.match(run("alice", ["show"]).stdout, /remember this/, "the last ones");
+  assert.match(run("alice", ["show", "99999"]).stdout, /has not read #99999/);
+  assert.match(run("bob", ["show", String(id)]).stdout, /has not read/, "only the session that read it");
+  const file = join(HOME, "read", "alice.jsonl");
+  assert.equal(statSync(file).mode & 0o777, 0o600);
+
+  // The Claude Code stop hook hands messages over; they are kept too.
+  const id2 = idOf(run("bob", ["send", "alice", "handed over at turn end"]).stdout);
+  const stop = hook("alice", "stop", { CLAUDE_CODE_MESSAGING_SOCKET: alice.path, CLAUDE_CODE_MESSAGING_TOKEN: "t-alice" });
+  assert.match(stop.stderr, /handed over at turn end/);
+  assert.match(run("alice", ["show", String(id2)]).stdout, /handed over at turn end/);
+});
+
 test("an older ccim rewriting the session file with one channel does not lose the others", async () => {
   run("multi", ["join", "team/multi", "--secret", SECRET]);
   run("multi", ["join", "other/multi", "--secret", SECRET]);

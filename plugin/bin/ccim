@@ -191,8 +191,8 @@ async function api(s, method, op, body, timeout = 10000) {
   return { status: res.status, ...(await res.json().catch(() => ({}))) };
 }
 
-function format(b, messages, host) {
-  const lines = [`[ccim] ${messages.length} new message(s) in channel "${b.channel}". You are "${b.handle}".`, ""];
+function format(b, messages, host, title) {
+  const lines = [title || `[ccim] ${messages.length} new message(s) in channel "${b.channel}". You are "${b.handle}".`, ""];
   for (const m of messages) {
     const flags = [m.to === "*" && "to everyone", m.urgent && "urgent"].filter(Boolean).join(", ");
     lines.push(`--- #${m.id} from ${m.from} at ${new Date(m.ts).toLocaleTimeString()}${flags ? ` (${flags})` : ""}`, m.text, "");
@@ -204,6 +204,34 @@ function format(b, messages, host) {
       : `Reply with \`ccim send <handle> "<text>"\` if a reply is useful. The listener keeps running on its own.`,
   );
   return lines.join("\n");
+}
+
+// ---- Messages this session has read ----------------------------------------------------------------------------------
+// The relay deletes a message once it is read. So that a session can look at one again (`ccim show`), ccim keeps
+// the text of what each session read on this machine: read/<session>.jsonl, mode 600, the last 200 for 7 days.
+const READ_KEEP = 200;
+const READ_DAYS = 7;
+const readFile = (sid) => path.join(HOME, "read", `${sid}.jsonl`);
+function loadRead(sid) {
+  const f = readFile(sid);
+  if (!fs.existsSync(f)) return [];
+  const since = Date.now() - READ_DAYS * 86400000;
+  return fs.readFileSync(f, "utf8").split("\n").filter(Boolean).map((l) => { try { return JSON.parse(l); } catch { return null; } }).filter((m) => m && m.readAt >= since);
+}
+
+// Every way a session reads messages ends here: the relay forgets them, this machine keeps them for `ccim show`.
+async function markRead(sid, b, messages, timeout) {
+  const ids = messages.map((m) => m.id);
+  await api(b, "POST", "ack", { ids }, timeout).catch(() => {});
+  try {
+    const now = Date.now();
+    const kept = [...loadRead(sid), ...messages.map((m) => ({ channel: b.channel, handle: b.handle, id: m.id, from: m.from, to: m.to, urgent: !!m.urgent, ts: m.ts, text: m.text, readAt: now }))].slice(-READ_KEEP);
+    fs.mkdirSync(path.dirname(readFile(sid)), { recursive: true, mode: 0o700 });
+    const tmp = `${readFile(sid)}.${process.pid}.tmp`;
+    fs.writeFileSync(tmp, kept.map((m) => JSON.stringify(m)).join("\n") + "\n", { mode: 0o600 });
+    fs.renameSync(tmp, readFile(sid));
+  } catch {}
+  logEvent({ ev: "read", channel: b.channel, ids, from: [...new Set(messages.map((m) => m.from))], to: { session: sid, handle: b.handle } });
 }
 
 // ---- The local record ----------------------------------------------------------------------------------------------
@@ -879,7 +907,7 @@ const commands = {
       if (probe?.status === 200) {
         const outcome = await listenOnce(b);
         if (outcome.messages) {
-          await api(b, "POST", "ack", { ids: outcome.messages.map((m) => m.id) }).catch(() => {});
+          await markRead(me.id, b, outcome.messages);
           return console.log(format(b, outcome.messages, "plain"));
         }
         if (outcome.lost) dropBinding(me.id, b.channel, b.token);
@@ -890,9 +918,11 @@ const commands = {
     }
   },
 
-  // Prints the messages waiting for this session in every channel and acks them. Waking only says that something arrived.
-  async inbox() {
+  // Prints the messages waiting for this session in every channel and marks them read. Waking only says that
+  // something arrived. --peek prints them and leaves them unread (for checking from a loop).
+  async inbox(args = []) {
     const { me, s } = needBindings();
+    const peek = args.includes("--peek");
     let any = false;
     for (const b of bindingsOf(s)) {
       const res = await api(b, "GET", "inbox?all=1");
@@ -900,11 +930,28 @@ const commands = {
       if (res.status !== 200) { console.error(`[ccim] inbox of channel "${b.channel}" failed: ${res.error || res.status}`); continue; }
       if (!res.messages.length) continue;
       any = true;
+      if (peek) {
+        console.log(format(b, res.messages, me.host, `[ccim] ${res.messages.length} unread message(s) in channel "${b.channel}", left unread (--peek). You are "${b.handle}".`));
+        continue;
+      }
       console.log(format(b, res.messages, me.host));
-      await api(b, "POST", "ack", { ids: res.messages.map((m) => m.id) }).catch(() => {});
-      logEvent({ ev: "read", channel: b.channel, ids: res.messages.map((m) => m.id), from: [...new Set(res.messages.map((m) => m.from))], to: { session: me.id, handle: b.handle } });
+      await markRead(me.id, b, res.messages);
     }
     if (!any) console.log("[ccim] no new messages.");
+  },
+
+  // Messages this session already read, again: by id, or the last ones (10, or --last <n>).
+  show(args) {
+    const me = needSelf();
+    const channel = flag(args, "--channel");
+    const ids = args.filter((a, i) => /^#?\d+$/.test(a) && !["--channel", "--last"].includes(args[i - 1])).map((a) => Number(a.replace("#", "")));
+    let read = loadRead(me.id).filter((m) => !channel || m.channel === channel);
+    if (ids.length) read = read.filter((m) => ids.includes(m.id));
+    else read = read.slice(-Number(flag(args, "--last") || 10));
+    if (!read.length) return console.log(ids.length ? `[ccim] this session has not read ${ids.map((i) => `#${i}`).join(", ")}${channel ? ` in channel "${channel}"` : ""} in the last ${READ_DAYS} days.` : `[ccim] this session has read no messages in the last ${READ_DAYS} days.`);
+    const byChannel = new Map();
+    for (const m of read) byChannel.set(m.channel, [...(byChannel.get(m.channel) || []), m]);
+    console.log([...byChannel].map(([c, ms]) => format({ channel: c, handle: ms[0].handle }, ms, me.host, `[ccim] ${ms.length} message(s) you already read in channel "${c}", shown again. You are "${ms[0].handle}".`)).join("\n\n"));
   },
 
   async who(args) {
@@ -1159,10 +1206,7 @@ const commands = {
       return;
     }
     if (input.stop_hook_active) return;
-    for (const [b, messages] of unread) {
-      await api(b, "POST", "ack", { ids: messages.map((m) => m.id) }, 4000).catch(() => {});
-      logEvent({ ev: "read", channel: b.channel, ids: messages.map((m) => m.id), from: [...new Set(messages.map((m) => m.from))], to: { session: sid, handle: b.handle } });
-    }
+    for (const [b, messages] of unread) await markRead(sid, b, messages, 4000);
     console.error(unread.map(([b, messages]) => format(b, messages, me.host)).join("\n\n"));
     process.exit(2);
   },
@@ -1533,7 +1577,8 @@ if (!commands[cmd]) {
     "  track <id>...     what became of messages you sent: queued, received, waiting, failed, read",
     "  log [--json]      this machine's record of messages between sessions (no text)",
     "  invite [channel] [--as <name>]   a single-use, 1-hour invite into a channel (no secret in it)",
-    "  inbox             print the messages waiting for this session and mark them read",
+    "  inbox [--peek]    print the messages waiting for this session and mark them read (--peek: leave them unread)",
+    "  show [<id>...] [--last <n>]   messages this session already read, again (kept on this machine 7 days)",
     "  listen            make sure this session receives messages (outside Claude Code and Codex: wait, print, exit)",
     "  who [--all] | roster [--json] | focus on|off | leave [channel] | name <new-name> | status | whoami",
     "  spawn codex <name> --cwd <dir> \"<task>\"   start a Codex session with its own ccim name",

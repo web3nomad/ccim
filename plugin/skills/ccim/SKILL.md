@@ -139,6 +139,8 @@ ccim rooms          # rooms this machine's sessions are in
 
 ```
 ccim inbox          # print the messages waiting for this session and mark them read
+ccim inbox --peek   # print them and leave them unread: use this to check from a loop or a script
+ccim show [<id>...] # messages this session already read, again (the last 10 without ids; kept 7 days on this machine)
 ccim who            # members of your channels, online state, focus state
 ccim focus on|off   # on: only --urgent messages interrupt; the rest are delivered when you finish a turn
 ccim status         # this session's channels and names, and whether the daemon runs

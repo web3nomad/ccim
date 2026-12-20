@@ -147,6 +147,8 @@ ccim track <消息编号>               # 自己发的消息到了哪一步：qu
 ccim log                           # 本机会话之间的消息记录：编号、名字、状态、时间，不存正文（~/.ccim/log/messages.jsonl，权限 600）
 ccim invite [频道] [--as 名字]      # 一次性邀请，一小时有效，不含 secret
 ccim inbox                         # 打印所有频道的未读消息并标记已读
+ccim inbox --peek                  # 只看不标已读，写等待循环时用这个
+ccim show [消息编号…]              # 重看本会话已读过的消息；不带编号看最近 10 条（正文存在本机 ~/.ccim/read/，权限 600，每个会话最近 200 条、7 天）
 ccim listen                        # Claude Code 和 Codex 里不用跑；其他地方收一批就退出
 ccim who                           # 各频道成员、在线、专注状态
 ccim status                        # 本会话在哪些频道、叫什么，常驻进程在不在跑
