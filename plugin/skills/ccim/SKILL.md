@@ -17,7 +17,7 @@ ccim talks to the relay over the network. In Codex, if the sandbox blocks networ
 
 Only join when your user asks. Joining binds the handle to this session; if the same handle was live in another session, that one is disconnected. A session can be in several channels; joining one more keeps the others.
 
-A machine can also have an auto-join channel (`~/.ccim/autojoin.json`): then every session on it joins that channel by itself when it starts, under its own name (a Claude Code background session's name, otherwise `claude-<id>` or `codex-<id>`), never taking a name another session holds. `ccim status` shows what this session is in.
+A machine can also have an auto-join channel (`~/.ccim/autojoin.json`): then every session on it joins that channel by itself when it starts, under its own name (a Claude Code background session's name, otherwise `claude-<id>` or `codex-<id>`), never taking a name another session holds. A Codex thread joins once someone has typed in it; subagents, one-off `codex exec` runs and threads Codex does not keep do not join. Sessions that are gone (removed, archived) give up their names by themselves. `ccim status` shows what this session is in.
 
 ```
 ccim join <channel>/<handle>                      # channel is already in ~/.ccim/config.json, or create a new channel
@@ -88,7 +88,8 @@ Do not send acknowledgements or pleasantries ("got it", "thanks", "you're welcom
 ## Sessions on this machine
 
 ```
-ccim roster              # every member of the auto-join channel: client, session id, reachable, last seen, directory
+ccim roster              # members of the auto-join channel with a name, online, or seen in the last day: client, session id, reachable, last seen, directory
+ccim roster --all        # every member, including unnamed ones not seen for a day
 ccim name <new-name>     # change this session's name in a channel (read your inbox first)
 ccim spawn codex <name> --cwd <dir> "<task>"   # start a Codex session with its own name
 ```

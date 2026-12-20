@@ -63,6 +63,7 @@ export class Channel extends DurableObject {
     const op = new URL(req.url).pathname.split("/")[3];
     if (op === "join" && req.method === "POST") return this.join(req);
     if (op === "delete" && req.method === "POST") return this.remove(req);
+    if (op === "remove-member" && req.method === "POST") return this.removeMember(req);
     if (op === "verify" && req.method === "POST") return this.verify(req);
     if (isRoomOp(op)) return handleRoom(this, op, req);
 
@@ -158,6 +159,17 @@ export class Channel extends DurableObject {
     }
     await this.ctx.storage.deleteAll();
     return json(200, { ok: true });
+  }
+
+  // Whoever holds the channel secret can remove one member: for names left behind by sessions that are gone, which
+  // no machine holds a token for any more. The member's connections close with TAKEN_OVER, its queue is dropped.
+  async removeMember(req) {
+    const channel = await this.ctx.storage.get("channel");
+    if (!channel) return json(404, { error: "no_such_channel" });
+    if ((await sha256(req.headers.get("x-ccim-secret") || "")) !== channel.secretHash) return json(403, { error: "wrong_secret" });
+    const { handle } = await req.json().catch(() => ({}));
+    if (!NAME.test(handle || "") || !(await this.ctx.storage.get(`m:${handle}`))) return json(404, { error: "unknown_handle" });
+    return this.leave(handle);
   }
 
   // Checks the secret without joining, creating or changing anything.

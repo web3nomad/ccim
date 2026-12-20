@@ -34,6 +34,15 @@ const V7B = "01a28eff-3b2e-7aaa-8bbb-0000feed0042";
 const codexName = (id) => `codex-${id.replace(/-/g, "").slice(-8)}`;
 
 let relay, relayLog = "";
+// Codex's own records of its threads (a stand-in for ~/.codex/state_5.sqlite).
+async function codexRecord(id, fields = {}) {
+  const { DatabaseSync } = await import("node:sqlite");
+  const db = new DatabaseSync(join(work, "codex-state.sqlite"));
+  db.exec("create table if not exists threads (id text primary key, name text, title text, cwd text, updated_at integer, source text, archived integer, has_user_event integer)");
+  const r = { name: null, title: "t", cwd: "/w", updated_at: Math.floor(Date.now() / 1000), source: "vscode", archived: 0, has_user_event: 1, ...fields };
+  db.prepare("insert or replace into threads values (?, ?, ?, ?, ?, ?, ?, ?)").run(id, r.name, r.title, r.cwd, r.updated_at, r.source, r.archived, r.has_user_event);
+  db.close();
+}
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 before(async () => {
@@ -78,7 +87,8 @@ const base = {
   CCIM_SCAN_MS: "300",
   CCIM_CLAUDE: FAKE_CLAUDE,
   CCIM_CODEX: FAKE_CODEX,
-  CCIM_CODEX_STATE: join(work, "no-codex-state.sqlite"),
+  CCIM_CODEX_STATE: join(work, "codex-state.sqlite"),
+  CCIM_TIDY_MS: "500",
   CLAUDE_CODE_MESSAGING_SOCKET: "",
   CLAUDE_CODE_MESSAGING_TOKEN: "",
   CLAUDE_CODE_SESSION_ID: "",
@@ -146,13 +156,18 @@ test("auto-join: a session joins the channel by itself under its own name, never
   const erin2 = fakeInbox("erin2");
   hook("erin-2", "start", { CLAUDE_CODE_MESSAGING_SOCKET: `uds:${erin2.path}` });
   assert.equal(state("erin-2").bindings["team-a"].handle, "erin-task-rin2", "same name: the second gets a suffix");
-  // A Codex thread without a usable name gets one from its id.
+  // A Codex thread joins once Codex has saved it and a person typed in it (prompt), not at start. Without a usable
+  // name it gets one from its id.
+  await codexRecord(V7A);
+  await codexRecord(V7B);
   hook(V7A, "start", { CCIM_HOST: "codex" });
+  assert.ok(!existsSync(join(HOME, "sessions", `${V7A}.json`)), "not at start");
+  hook(V7A, "prompt", { CCIM_HOST: "codex" }, { prompt: "hello" });
   assert.equal(state(V7A).bindings["team-a"].handle, codexName(V7A));
   // The hook of a Codex thread has no thread id in its environment: its parent process says it is Codex.
   const ps = join(work, "ps-hook.txt");
   writeFileSync(ps, "300 200 /bin/sh\n200 100 codex\n100 1 /sbin/launchd\n");
-  const r = spawnSync(process.execPath, [CLI, "hook", "start"], { env: { ...base, CCIM_FAKE_PS: ps, CCIM_FAKE_PID: "300" }, input: JSON.stringify({ session_id: V7B, cwd: "/work/v7b" }), encoding: "utf8" });
+  const r = spawnSync(process.execPath, [CLI, "hook", "stop"], { env: { ...base, CCIM_FAKE_PS: ps, CCIM_FAKE_PID: "300" }, input: JSON.stringify({ session_id: V7B, cwd: "/work/v7b" }), encoding: "utf8" });
   assert.equal(r.status, 0, r.stderr);
   assert.equal(state(V7B).host, "codex");
   assert.equal(state(V7B).bindings["team-a"].handle, codexName(V7B), "same timestamp prefix, different name");
@@ -167,10 +182,20 @@ test("auto-join: a session joins the channel by itself under its own name, never
   assert.match(run("erin-1", ["inbox"]).stdout, /welcome/);
 });
 
-test("a Codex started from inside a Claude Code session is its tool and does not join by itself", async () => {
-  const id = "01a28f01-4501-75b3-bffd-9ff6a6404d17";
-  hook(id, "start", { CCIM_HOST: "codex", CLAUDE_CODE_SESSION_ID: "the-claude-session-that-asked-for-a-review" });
-  assert.ok(!existsSync(join(HOME, "sessions", `${id}.json`)), "no binding, no file");
+test("Codex threads that are not a conversation of their own do not join by themselves", async () => {
+  const cases = {
+    "01a28f01-4501-75b3-bffd-9ff6a6404d17": [{}, { CLAUDE_CODE_SESSION_ID: "the-claude-session-that-asked-for-a-review" }], // a review for Claude Code
+    "01a28f02-0000-7000-8000-00000000ee01": [null, {}], // never saved by Codex (ephemeral)
+    "01a28f02-0000-7000-8000-00000000ee02": [{ source: "exec" }, {}], // a one-off codex exec run
+    "01a28f02-0000-7000-8000-00000000ee03": [{ source: '{"subagent":{"other":"guardian"}}' }, {}], // a subagent
+    "01a28f02-0000-7000-8000-00000000ee04": [{ has_user_event: 0 }, {}], // nobody typed in it
+    "01a28f02-0000-7000-8000-00000000ee05": [{ archived: 1 }, {}], // archived
+  };
+  for (const [id, [record, extra]] of Object.entries(cases)) {
+    if (record) await codexRecord(id, record);
+    for (const ev of ["start", "prompt", "stop"]) hook(id, ev, { CCIM_HOST: "codex", ...extra }, { prompt: "hi" });
+    assert.ok(!existsSync(join(HOME, "sessions", `${id}.json`)), `${id}: no binding, no file`);
+  }
 });
 
 test("leaving the auto-join channel sticks", async () => {
@@ -241,7 +266,7 @@ test("roster: every member of the auto-join channel, with client, id and reachab
   assert.equal(erin.state, "working");
   assert.ok(["online", "offline"].includes(erin.reachable));
   assert.ok(rows.every((r) => r.channel === "team-a"), "only the auto-join channel");
-  assert.equal(rows.find((r) => r.handle === codexName(V7A)).client, "codex");
+  assert.equal(rows.find((r) => r.handle === codexName(V7A)).client, "codex", "unnamed but active: listed");
   assert.match(run("bob", ["who", "--all"]).stdout, /team-a\/erin-task {2}claude {2}e9e9e9e9/);
   // Reaching a local session by its id.
   assert.match(run("bob", ["send", "e9e9e9e9", "by id"]).stdout, /-> team-a\/erin-task/);
@@ -329,13 +354,59 @@ test("a Codex turn end announces focus-held messages once, never in a loop", asy
   run(THREAD, ["focus", "off"], { CCIM_HOST: "codex" });
 });
 
-test("a session that joined by itself and was not seen for long leaves; one joined by hand stays", async () => {
-  const old = Date.now() - 30 * 86400000;
-  for (const sid of [V7A, "carol"]) {
-    const s = state(sid);
-    writeFileSync(join(HOME, "sessions", `${sid}.json`), JSON.stringify({ ...s, seenAt: old, inbox: null }));
-  }
-  assert.ok(await until(() => !existsSync(join(HOME, "sessions", `${V7A}.json`)), 10000), "auto-joined and idle: removed");
-  assert.match(run("bob", ["send", `team-a/${codexName(V7A)}`, "x"]).stderr, /no "codex-/);
-  assert.ok(existsSync(join(HOME, "sessions", "carol.json")), "joined by hand: kept");
+test("sessions that are gone give up their names; ones joined by hand stay unless the session was removed", async () => {
+  const day = 86400000;
+  const age = (sid, ms, extra = {}) => writeFileSync(join(HOME, "sessions", `${sid}.json`), JSON.stringify({ ...state(sid), seenAt: Date.now() - ms, inbox: null, ...extra }));
+  const gone = (sid) => !existsSync(join(HOME, "sessions", `${sid}.json`));
+
+  // An archived Codex thread: at once.
+  await codexRecord(V7B, { archived: 1 });
+  // A Codex thread Codex never saved, auto-joined, unseen for 2 days (written as an earlier ccim would have).
+  const EPH = "01a28f03-0000-7000-8000-00000000eeee";
+  const j = await fetch(`${BASE}/c/team-a/join`, { method: "POST", headers: { "content-type": "application/json", "x-ccim-secret": SECRET_A }, body: JSON.stringify({ handle: "codex-0000eeee", ifAbsent: true }) }).then((r) => r.json());
+  writeFileSync(join(HOME, "sessions", `${EPH}.json`), JSON.stringify({ v: 2, host: "codex", seenAt: Date.now() - 2 * day, bindings: { "team-a": { relay: BASE, handle: "codex-0000eeee", token: j.token, auto: true } } }));
+  // A named Claude Code background session that was removed (no longer listed), joined by hand.
+  writeFileSync(AGENTS, JSON.stringify(JSON.parse(readFileSync(AGENTS, "utf8")).filter((a) => a.sessionId !== ERIN9)));
+  const erinName = state(ERIN9).bindings["team-a"].handle;
+  age(ERIN9, 2 * day);
+  // A Claude Code session that is gone but was seen 10 minutes ago: kept for now (it may be coming back).
+  const g = await fetch(`${BASE}/c/team-a/join`, { method: "POST", headers: { "content-type": "application/json", "x-ccim-secret": SECRET_A }, body: JSON.stringify({ handle: "gina", ifAbsent: true }) }).then((r) => r.json());
+  writeFileSync(join(HOME, "sessions", "gina.json"), JSON.stringify({ v: 2, host: "claude", name: "Gina", seenAt: Date.now() - 600000, inbox: null, bindings: { "team-a": { relay: BASE, handle: "gina", token: g.token } } }));
+  // carol joined by hand, has no name, not listed: kept.
+  age("carol", 30 * day);
+
+  assert.ok(await until(() => gone(V7B) && gone(EPH) && gone(ERIN9), 10000), "archived, never saved, removed: gone");
+  assert.match(run("bob", ["send", `team-a/${codexName(V7B)}`, "x"]).stderr, /no "codex-/);
+  assert.match(run("bob", ["send", `team-a/${erinName}`, "x"]).stderr, new RegExp(`no "${erinName}"`), "the name is free again");
+  assert.ok(!gone("gina"), "seen recently: kept");
+  assert.ok(!gone("carol"), "joined by hand: kept");
+  assert.ok(!gone(V7A), "a live Codex thread: kept");
+
+  // If Claude Code's list cannot be read, nothing is decided from it.
+  writeFileSync(FAKE_CLAUDE, "#!/bin/sh\nexit 1\n");
+  age("gina", 2 * day);
+  await sleep(2000);
+  assert.ok(!gone("gina"), "list unreadable: kept");
+  writeFileSync(FAKE_CLAUDE, `#!/bin/sh\ncat "${AGENTS}"\n`);
+  assert.ok(await until(() => gone("gina"), 10000), "list readable again: gone");
+});
+
+test("whoever holds the secret can remove a member nobody holds any more", async () => {
+  await fetch(`${BASE}/c/team-a/join`, { method: "POST", headers: { "content-type": "application/json", "x-ccim-secret": SECRET_A }, body: JSON.stringify({ handle: "orphan", ifAbsent: true }) });
+  const wrong = await fetch(`${BASE}/c/team-a/remove-member`, { method: "POST", headers: { "content-type": "application/json", "x-ccim-secret": "nope" }, body: JSON.stringify({ handle: "orphan" }) });
+  assert.equal(wrong.status, 403);
+  assert.match(run("bob", ["remove", "team-a/orphan"]).stdout, /removed "orphan" from channel "team-a"/);
+  assert.match(run("bob", ["send", "team-a/orphan", "x"]).stderr, /no "orphan"/);
+  assert.match(run("bob", ["remove", "team-a/orphan"]).stderr, /no "orphan"/);
+});
+
+test("roster lists named and recently seen members; --all lists everyone", async () => {
+  const j = await fetch(`${BASE}/c/team-a/join`, { method: "POST", headers: { "content-type": "application/json", "x-ccim-secret": SECRET_A }, body: JSON.stringify({ handle: "codex-1111aaaa", ifAbsent: true }) }).then((r) => r.json());
+  writeFileSync(join(HOME, "sessions", "old-codex.json"), JSON.stringify({ v: 2, host: "codex", seenAt: Date.now() - 3 * 86400000, bindings: { "team-a": { relay: BASE, handle: "codex-1111aaaa", token: j.token } } }));
+  const short = run("bob", ["roster"]).stdout;
+  assert.doesNotMatch(short, /codex-1111aaaa/);
+  assert.match(short, /more without a name and not seen in the last day; `ccim roster --all`/);
+  assert.match(short, /team-a\/bob/);
+  const all = run("bob", ["roster", "--all"]);
+  assert.match(all.stdout, /codex-1111aaaa/, all.stdout + all.stderr);
 });

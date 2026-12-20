@@ -1,0 +1,38 @@
+{
+  "description": "Keep this Codex thread reachable: join the auto-join channel once a person has typed, announce messages held back at the end of a turn, tell the relay a human is present. No SessionEnd hook: a Codex thread stays reachable after its session ends.",
+  "hooks": {
+    "SessionStart": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "\"${CLAUDE_PLUGIN_ROOT}/bin/ccim\" hook start",
+            "timeout": 5
+          }
+        ]
+      }
+    ],
+    "UserPromptSubmit": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "\"${CLAUDE_PLUGIN_ROOT}/bin/ccim\" hook prompt",
+            "timeout": 5
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "\"${CLAUDE_PLUGIN_ROOT}/bin/ccim\" hook stop",
+            "timeout": 10
+          }
+        ]
+      }
+    ]
+  }
+}

@@ -28,6 +28,11 @@ const NAME = /^[a-z0-9][a-z0-9_-]{0,31}$/;
 // A session that joined only by itself and was not seen for this long leaves, so the roster does not fill with
 // sessions that are long gone. Sessions joined by hand are never removed this way.
 const PRUNE_MS = Number(process.env.CCIM_PRUNE_MS || 14 * 86400000);
+// A session that is gone (removed, ended, never saved) gives up its names once it was not seen this long. A session
+// resumed later joins again by itself under the same name; what was sent to it meanwhile is not kept.
+const GONE_MS = Number(process.env.CCIM_GONE_MS || 3600000);
+// How often the daemon looks for sessions that are gone.
+const TIDY_MS = Number(process.env.CCIM_TIDY_MS || 5 * 60000);
 
 const readJson = (file, fallback) => { try { return JSON.parse(fs.readFileSync(file, "utf8")); } catch { return fallback; } };
 const writeJson = (file, data) => {
@@ -526,8 +531,13 @@ async function runDaemon() {
       });
   };
 
+  let tidied = 0;
   for (;;) {
     if (readJson(DAEMON, null)?.pid !== process.pid) break;
+    if (Date.now() - tidied > TIDY_MS) {
+      tidied = Date.now();
+      await tidy(false).catch(() => {});
+    }
     const want = new Map();
     const hosts = new Map();
     const sessions = allSessions();
@@ -538,15 +548,7 @@ async function runDaemon() {
       if (s.host !== "codex" && !s.inbox?.socket) continue;
       stopLegacy(s.legacy);
       hosts.set(sid, s);
-      if (!(await reachable(sid, s))) {
-        const auto = Object.values(s.bindings);
-        if (auto.length && auto.every((b) => b.auto) && Date.now() - lastActive(sid, s) > PRUNE_MS && !loadRooms(sid).memberships.length) {
-          for (const b of bindingsOf(s)) await api(b, "POST", "leave", null, 5000).catch(() => {});
-          fs.rmSync(sessionFile(sid), { force: true });
-          fs.rmSync(bindingsFile(sid), { force: true });
-        }
-        continue;
-      }
+      if (!(await reachable(sid, s))) continue;
       for (const [channel, b] of Object.entries(s.bindings)) {
         const key = `c:${sid}:${channel}:${crypto.createHash("sha256").update(String(b.token)).digest("hex").slice(0, 12)}`;
         want.set(key, () => channelWatcher(sid, channel, key, b));
@@ -571,16 +573,25 @@ async function runDaemon() {
 // ---- Names and the local roster -------------------------------------------------------------------------------------
 
 // Claude Code background sessions have names (`claude --bg -n`); `claude agents` lists them.
-function claudeAgents() {
+// Claude Code's background sessions, including finished ones. Null when the list could not be read, so a failure is
+// never taken to mean that every session was removed.
+function claudeAgentsChecked() {
   const r = spawnSync(process.env.CCIM_CLAUDE || "claude", ["agents", "--json", "--all"], { encoding: "utf8", timeout: 4000, env: cleanEnv() });
-  try { return JSON.parse(r.stdout || "[]"); } catch { return []; }
+  try {
+    const list = JSON.parse(r.stdout);
+    return r.status === 0 && Array.isArray(list) ? list : null;
+  } catch {
+    return null;
+  }
 }
+const claudeAgents = () => claudeAgentsChecked() || [];
 
 // Codex keeps its threads in a SQLite file. Read only; subagent threads (reviews, helpers) are not sessions of their own.
 function codexThreads(ids) {
   const file = process.env.CCIM_CODEX_STATE || path.join(process.env.CODEX_HOME || path.join(os.homedir(), ".codex"), "state_5.sqlite");
-  if (!fs.existsSync(file) || !ids.length) return new Map();
-  const q = `select id, name, title, cwd, updated_at, source, archived from threads where id in (${ids.map(() => "?").join(",")})`;
+  if (!fs.existsSync(file)) return new Map();
+  if (!ids.length) return Object.assign(new Map(), { ok: true });
+  const q = `select * from threads where id in (${ids.map(() => "?").join(",")})`;
   try {
     // node:sqlite still prints an ExperimentalWarning; hooks must stay quiet.
     const emit = process.emitWarning;
@@ -589,7 +600,8 @@ function codexThreads(ids) {
     const db = new DatabaseSync(file, { readOnly: true });
     const rows = db.prepare(q).all(...ids);
     db.close();
-    return new Map(rows.map((r) => [r.id, { ...r }]));
+    // ok: the records were read, so a thread missing from them was never saved by Codex.
+    return Object.assign(new Map(rows.map((r) => [r.id, { ...r }])), { ok: true });
   } catch {
     return new Map();
   }
@@ -604,9 +616,16 @@ function nativeName(host, sid) {
 // one-off `codex exec` runs, and any Codex started from inside a Claude Code session (a review a Claude Code session
 // asked Codex for carries that session's id in its environment). `ccim spawn` gives its threads a clean environment
 // and their name up front, so they are not affected.
-function isHelperThread(sid) {
-  if (process.env.CLAUDE_CODE_SESSION_ID || process.env.CLAUDECODE) return true;
-  return /subagent|^exec$/.test(codexThreads([sid]).get(sid)?.source || "");
+const isHelperSource = (t) => /subagent|^exec$/.test(t?.source || "");
+
+// A Codex thread joins the auto-join channel by itself only when it is a conversation of its own: Codex saved it
+// (a thread it did not save cannot be woken later), a person typed in it, it is not archived, and it is not a tool of
+// something else (a subagent, a one-off `codex exec`, a review a Claude Code session asked for). `ccim spawn`
+// names its threads itself and is not affected.
+function codexJoinsByItself(sid) {
+  if (process.env.CLAUDE_CODE_SESSION_ID || process.env.CLAUDECODE) return false;
+  const t = codexThreads([sid]).get(sid);
+  return !!t && !t.archived && !isHelperSource(t) && t.has_user_event !== 0; // an older Codex without the column: assume yes
 }
 
 function autoConfig() {
@@ -618,7 +637,7 @@ function autoConfig() {
 async function autoJoin(sid, s) {
   const auto = autoConfig();
   if (!auto || s.autoOff || s.bindings[auto.channel]) return;
-  if (s.host === "codex" && isHelperThread(sid)) return;
+  if (s.host === "codex" && !codexJoinsByItself(sid)) return;
   const config = loadConfig();
   const cred = credOf(config, auto.channel);
   if (!cred) return;
@@ -703,7 +722,8 @@ async function roster() {
     for (const m of who?.status === 200 ? who.members : []) {
       const l = local.get(`${channel}/${m.handle}`);
       const native = l && (l.s.host === "codex" ? threads.get(l.sid) : agents.get(l.sid));
-      const seenAt = m.online ? Date.now() : l?.s.seenAt || null;
+      // A Codex thread counts as seen when it last ran, by its own record: the daemon keeps it connected for days.
+      const seenAt = l?.s.host === "codex" ? Math.max(l.s.seenAt || 0, (native?.updated_at || 0) * 1000) || null : m.online ? Date.now() : l?.s.seenAt || null;
       rows.push({
         channel,
         handle: m.handle,
@@ -955,7 +975,7 @@ const commands = {
   },
 
   async who(args) {
-    if (args.includes("--all")) return commands.roster(args.filter((a) => a !== "--all"));
+    if (args.includes("--all")) return commands.roster(args);
     const { s } = needBindings();
     for (const b of bindingsOf(s)) {
       const res = await api(b, "GET", "who");
@@ -967,13 +987,43 @@ const commands = {
 
   // Every session reachable through this machine's channels: the auto-join channel, or all with --every.
   async roster(args) {
-    const rows = await roster();
+    const all = await roster();
+    // By default: members with a name of their own, and any member online or seen in the last day.
+    const unnamed = (r) => /^(codex|claude)-[0-9a-f]{8}(-[0-9a-z]{4})?$/.test(r.handle);
+    const recent = (r) => Date.now() - (r.seenAt || 0) < 86400000;
+    const rows = args.includes("--all") ? all : all.filter((r) => !unnamed(r) || recent(r) || (r.client !== "codex" && r.reachable === "online"));
     if (args.includes("--json")) return console.log(JSON.stringify(rows));
-    if (!rows.length) return console.log("[ccim] no channel on this machine to list.");
+    if (!all.length) return console.log("[ccim] no channel on this machine to list.");
     const ago = (t) => (!t ? "-" : Date.now() - t < 60000 ? "now" : Date.now() - t < 3600000 ? `${Math.round((Date.now() - t) / 60000)}m ago` : Date.now() - t < 86400000 ? `${Math.round((Date.now() - t) / 3600000)}h ago` : `${Math.round((Date.now() - t) / 86400000)}d ago`);
     for (const r of rows) {
       console.log([`${r.channel}/${r.handle}`, r.client, r.id ? shortId(r.client, r.id) : "-", r.reachable + (r.focus ? " focus" : ""), `seen ${ago(r.seenAt)}`, r.state || "", r.name && slug(r.name) !== r.handle ? `"${r.name}"` : "", r.cwd || ""].filter(Boolean).join("  "));
     }
+    if (rows.length < all.length) console.log(`[ccim] ${all.length - rows.length} more without a name and not seen in the last day; \`ccim roster --all\` lists them.`);
+  },
+
+  // Removes another member from a channel this machine holds the secret of. For names no session holds any more.
+  async remove(args) {
+    const m = (args[0] || "").match(/^([a-z0-9][a-z0-9_-]{0,31})\/([a-z0-9][a-z0-9_-]{0,31})$/);
+    if (!m) die("usage: ccim remove <channel>/<name>   (needs the channel secret on this machine)");
+    const [, channel, handle] = m;
+    const config = loadConfig();
+    const secret = config.channels[channel]?.secret || die(`this machine does not hold the secret of channel "${channel}" (a join key is not enough)`);
+    const res = await api({ relay: relayOf(config), channel, secret }, "POST", "remove-member", { handle });
+    if (res.status === 404) die(`no "${handle}" in channel "${channel}"`);
+    if (res.status !== 200) die(`remove failed: ${res.error || res.status}`);
+    for (const [sid, s] of allSessions()) if (s.bindings[channel]?.handle === handle) dropBinding(sid, channel, s.bindings[channel].token);
+    console.log(`[ccim] removed "${handle}" from channel "${channel}". Its queued messages are gone.`);
+  },
+
+  // The names the daemon gives up for sessions that are gone (it does this every few minutes by itself).
+  async tidy(args) {
+    const dry = args.includes("--dry-run");
+    const gone = await tidy(dry);
+    if (!gone.length) return console.log("[ccim] nothing to tidy: every session on this machine can still get messages.");
+    const byReason = new Map();
+    for (const g of gone) byReason.set(g.reason, [...(byReason.get(g.reason) || []), ...g.channels.map((c) => `${c}/${g.s.bindings[c].handle}`)]);
+    console.log(`[ccim] ${dry ? "would give up" : "gave up"} ${[...byReason.values()].flat().length} name(s):`);
+    for (const [reason, names] of byReason) console.log(`  ${reason} (${names.length}): ${names.join(", ")}`);
   },
 
   async focus(args) {
@@ -1148,7 +1198,8 @@ const commands = {
       s.cwd = input.cwd || s.cwd;
       s.name = nativeName(me.host, sid) || s.name;
       touch(me, s);
-      await autoJoin(sid, s).catch(() => {});
+      // A Codex thread is only saved, and its first prompt only known, once it runs: it joins from a later hook.
+      if (me.host !== "codex") await autoJoin(sid, s).catch(() => {});
       if (!Object.keys(s.bindings).length && !rooms && !s.autoOff) return void fs.rmSync(sessionFile(sid), { force: true });
       saveSession(sid, s);
       stopLegacy(s.legacy || []);
@@ -1159,6 +1210,14 @@ const commands = {
       return console.log(s.inbox?.socket
         ? `ccim: this session is joined to ${where}. New messages wake it with a note to run \`ccim inbox\`.`
         : `ccim: this session is joined to ${where}. Run \`ccim listen\` in the background to receive messages.`);
+    }
+    // A Codex thread joins the auto-join channel when a person has typed in it (see codexJoinsByItself).
+    if (me.host === "codex" && (event === "prompt" || event === "stop") && autoConfig() && !s?.autoOff && !s?.bindings?.[autoConfig().channel]) {
+      const fresh = s || newSession(me.host);
+      fresh.cwd = input.cwd || fresh.cwd;
+      fresh.name = nativeName(me.host, sid) || fresh.name;
+      await autoJoin(sid, touch(me, fresh)).catch(() => {});
+      if (Object.keys(fresh.bindings).length) s = fresh;
     }
     if (!s && !loadRooms(sid).memberships.length) return;
     s ||= newSession(me.host);
@@ -1248,6 +1307,70 @@ function printReceipts(b, receipts, json) {
   if (!receipts.length) return console.log("[ccim] no receipt found (not a message this session sent, or older than 7 days).");
   const words = { queued: "queued, not yet taken by the session", received: "received: the session took the wake", waiting: "waiting: queued in the Codex thread, which could not be started; it runs when the thread is next opened", failed: "failed: could not be handed to the session", read: "read" };
   for (const r of receipts) console.log(`[ccim] #${r.id} -> ${b.channel}/${r.to}: ${words[r.state] || r.state}${r.reason ? ` (${r.reason})` : ""}${r.gone ? "; the member has left" : ""}  ${new Date(r.at).toLocaleTimeString()}`);
+}
+
+// Names held by sessions that can no longer get messages. Each entry: { sid, s, channels, reason }.
+//   - A Codex thread that was archived: all its names.
+//   - An auto-joined Codex thread that is a subagent or a one-off exec run, or that Codex never saved (seen > 1 day ago).
+//   - A Claude Code background session that was removed (no longer listed, not running, seen > 1 day ago): all names.
+//   - An auto-joined Claude Code session not listed and not running, seen > 1 day ago (an ended terminal session).
+//   - An auto-joined session without a name of its own, not active for PRUNE_MS.
+// Names a session was given by hand stay in every case not listed above. When a source (Claude's list, Codex's
+// records) cannot be read, nothing is decided from it.
+async function goneSessions() {
+  const sessions = allSessions();
+  const agents = claudeAgentsChecked();
+  const listed = new Set((agents || []).map((a) => a.sessionId));
+  const threads = codexThreads(sessions.filter(([, s]) => s.host === "codex").map(([sid]) => sid));
+  const now = Date.now();
+  const out = [];
+  for (const [sid, s] of sessions) {
+    const all = Object.keys(s.bindings);
+    if (!all.length) continue;
+    const auto = all.filter((c) => s.bindings[c].auto);
+    const unseen = now - (s.seenAt || 0);
+    const hit = (channels, reason) => channels.length && out.push({ sid, s, channels, reason });
+    if (s.host === "codex") {
+      if (!threads.ok) continue;
+      const t = threads.get(sid);
+      const active = Math.max(s.seenAt || 0, (t?.updated_at || 0) * 1000);
+      if (t?.archived) hit(all, "archived Codex thread");
+      else if (t && isHelperSource(t)) hit(auto, t.source === "exec" ? "one-off codex exec run" : "Codex subagent");
+      else if (!t && unseen > GONE_MS) hit(auto, "Codex never saved the thread");
+      else if (!s.name && now - active > PRUNE_MS) hit(auto, "unnamed, not active for long");
+      continue;
+    }
+    if (!agents || listed.has(sid) || (await socketAlive(s.inbox?.socket))) {
+      if (!s.name && unseen > PRUNE_MS) hit(auto, "unnamed, not active for long");
+      continue;
+    }
+    if (unseen <= GONE_MS) continue;
+    if (s.name) hit(all, "Claude Code session removed");
+    else hit(auto, "Claude Code session ended");
+  }
+  return out;
+}
+
+// Gives up the names of sessions that are gone, and forgets sessions left with nothing. dryRun: only report.
+async function tidy(dryRun) {
+  const gone = await goneSessions();
+  if (dryRun) return gone;
+  for (const g of gone) {
+    const fresh = loadSession(g.sid);
+    if (!fresh) continue;
+    for (const channel of g.channels) {
+      const b = fresh.bindings[channel];
+      if (!b) continue;
+      await api(bindingApi(b, channel), "POST", "leave", null, 5000).catch(() => {});
+      delete fresh.bindings[channel];
+    }
+    daemonLog({ ev: "retired", session: g.sid, reason: g.reason, names: g.channels.map((c) => `${c}/${g.s.bindings[c].handle}`) });
+    if (!Object.keys(fresh.bindings).length && !loadRooms(g.sid).memberships.length) {
+      fs.rmSync(sessionFile(g.sid), { force: true });
+      fs.rmSync(bindingsFile(g.sid), { force: true });
+    } else saveSession(g.sid, fresh);
+  }
+  return gone;
 }
 
 function dropBinding(sid, channel, token) {
@@ -1577,6 +1700,8 @@ if (!commands[cmd]) {
     "  track <id>...     what became of messages you sent: queued, received, waiting, failed, read",
     "  log [--json]      this machine's record of messages between sessions (no text)",
     "  invite [channel] [--as <name>]   a single-use, 1-hour invite into a channel (no secret in it)",
+    "  tidy [--dry-run]  give up the names of sessions on this machine that are gone (the daemon does this every 5 minutes)",
+    "  remove <channel>/<name>   remove another member (needs the channel secret): for names no session holds any more",
     "  inbox [--peek]    print the messages waiting for this session and mark them read (--peek: leave them unread)",
     "  show [<id>...] [--last <n>]   messages this session already read, again (kept on this machine 7 days)",
     "  listen            make sure this session receives messages (outside Claude Code and Codex: wait, print, exit)",
