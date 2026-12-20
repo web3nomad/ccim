@@ -21,6 +21,7 @@ const RETRY_MS = (process.env.CCIM_RETRY_MS || process.env.CCIM_ROOM_RETRY_MS ||
 // The daemon looks at the session files this often.
 const SCAN_MS = Number(process.env.CCIM_SCAN_MS || 2000);
 const PING_MS = Number(process.env.CCIM_PING_MS || 30000);
+const CONNECT_MS = Number(process.env.CCIM_CONNECT_MS || 20000);
 // A Codex thread that ran nothing for this long is not kept connected (it stays a member; messages wait for it).
 const CODEX_IDLE_MS = Number(process.env.CCIM_CODEX_IDLE_MS || 7 * 86400000);
 const NAME = /^[a-z0-9][a-z0-9_-]{0,31}$/;
@@ -393,107 +394,108 @@ async function runDaemon() {
     chains.set(key, next);
   };
 
-  // One connection per binding: a binding that changes (taken over by name, renamed, joined again) is a new
-  // binding, so the scan stops this watcher and starts one for the new binding.
-  const channelWatcher = (sid, channel, key, b) => {
-    let stopped = false, ws;
+  // One WebSocket to the relay, until it closes. Resolves with { code, wasOpen }. A connection that does not open
+  // within CONNECT_MS, or stops answering pings, counts as closed (1006) even if no close ever arrives: a network
+  // drop can leave either hanging forever, and the watcher would then never reconnect.
+  const connect = (url, token, label, onMessage, conn) =>
+    new Promise((resolve) => {
+      let wasOpen = false, ping, lastPong = Date.now(), done = false;
+      const finish = (code) => {
+        if (done) return;
+        done = true;
+        clearTimeout(opening);
+        clearInterval(ping);
+        try { conn.ws.close(); } catch {}
+        daemonLog({ ev: "closed", ...label, code, wasOpen });
+        resolve({ code, wasOpen });
+      };
+      const ws = (conn.ws = new WebSocket(url, ["ccim", token]));
+      const opening = setTimeout(() => finish(1006), CONNECT_MS);
+      ws.onopen = () => {
+        wasOpen = true;
+        clearTimeout(opening);
+        daemonLog({ ev: "open", ...label });
+        ping = setInterval(() => {
+          if (Date.now() - lastPong > 2.5 * PING_MS) return finish(1006);
+          try { ws.send("ping"); } catch {}
+        }, PING_MS);
+      };
+      ws.onmessage = ({ data }) => {
+        lastPong = Date.now();
+        if (data === "pong") return;
+        let msg;
+        try { msg = JSON.parse(data); } catch { return; }
+        onMessage(msg);
+      };
+      ws.onerror = () => {};
+      ws.onclose = ({ code }) => finish(code);
+    });
+
+  // Reconnects with backoff until the watcher is stopped, `still()` says it is no longer wanted, or the relay says
+  // the membership is gone (4001: taken over or left; 4003: channel deleted), which `gone(code)` handles.
+  const watch = (key, label, url, token, still, gone, onMessage) => {
+    const conn = { stopped: false, ws: null };
+    const id = Symbol(key);
     (async () => {
-      for (let backoff = 1000; !stopped; backoff = Math.min(backoff * 2, 30000)) {
-        if (loadSession(sid)?.bindings?.[channel]?.token !== b.token) break;
-        const outcome = await new Promise((resolve) => {
-          ws = new WebSocket(`${b.relay.replace(/^http/, "ws")}/c/${channel}/listen`, ["ccim", b.token]);
-          let wasOpen = false, ping, flush, top = 0, ids = [], froms = new Set();
-          // A connection that stops answering pings is dead even if no close ever arrives: drop it and reconnect.
-          let lastPong = Date.now();
-          ws.onopen = () => {
-            wasOpen = true;
-            daemonLog({ ev: "open", channel, handle: b.handle, session: sid });
-            ping = setInterval(() => {
-              if (Date.now() - lastPong > 2.5 * PING_MS) { clearInterval(ping); try { ws.close(); } catch {} return resolve({ code: 1006, wasOpen, silent: true }); }
-              try { ws.send("ping"); } catch {}
-            }, PING_MS);
-          };
-          ws.onmessage = ({ data }) => {
-            lastPong = Date.now();
-            if (data === "pong") return;
-            let msg;
-            try { msg = JSON.parse(data); } catch { return; }
-            if (msg.type !== "msg") return;
-            top = Math.max(top, msg.id);
-            ids.push(msg.id);
-            froms.add(msg.from);
-            flush ||= setTimeout(() => {
-              flush = undefined;
-              const batch = ids, from = [...froms];
-              ids = [];
-              froms = new Set();
-              // Tells the sender's side (receipts) and this machine's record how the wake ended.
-              deliver(sid, key, top, WAKE_TEXT(channel, b.handle), null, (state, reason) => {
-                api(bindingApi(b, channel), "POST", "receipt", { ids: batch, state, reason }, 5000).catch(() => {});
-                logEvent({ ev: state, channel, ids: batch, from, to: { session: sid, handle: b.handle }, ...(reason && { reason }) });
-              });
-            }, BATCH_MS);
-          };
-          ws.onerror = () => {};
-          ws.onclose = ({ code }) => { clearInterval(ping); resolve({ code, wasOpen }); };
-        });
-        daemonLog({ ev: "closed", channel, handle: b.handle, session: sid, code: outcome.code, wasOpen: outcome.wasOpen, stopped });
-        if (stopped) break;
-        // 4001: the handle was taken over or left; 4003: the channel was deleted. Either way the binding is gone.
-        if (outcome.code === 4001 || outcome.code === 4003) {
-          const s = loadSession(sid);
-          if (s?.bindings[channel]?.token === b.token) { delete s.bindings[channel]; saveSession(sid, s); }
-          if (outcome.code === 4003) logEvent({ ev: "channel_deleted", channel, to: { session: sid, handle: b.handle } });
-          break;
-        }
+      for (let backoff = 1000; !conn.stopped; backoff = Math.min(backoff * 2, 30000)) {
+        if (!still()) break;
+        const outcome = await connect(url, token, label, onMessage, conn);
+        if (conn.stopped) break;
+        if (outcome.code === 4001 || outcome.code === 4003) { gone(outcome.code); break; }
         if (outcome.wasOpen) backoff = 1000;
         await sleep(outcome.code === 4002 ? 5000 : backoff);
       }
       if (watchers.get(key)?.id === id) watchers.delete(key);
-    })();
-    const id = Symbol(key);
-    return { id, stop: () => { stopped = true; try { ws?.close(1000); } catch {} } };
+    })().catch(() => { if (watchers.get(key)?.id === id) watchers.delete(key); });
+    return { id, stop: () => { conn.stopped = true; try { conn.ws?.close(1000); } catch {} } };
   };
 
-  const roomWatcher = (sid, m) => {
-    const key = `r:${sid}:${roomKey(m)}`;
-    let stopped = false, ws;
+  // One connection per binding: a binding that changes (taken over by name, renamed, joined again) is a new
+  // binding, so the scan stops this watcher and starts one for the new binding.
+  const channelWatcher = (sid, channel, key, b) => {
+    let top = 0, ids = [], froms = new Set(), flush;
+    return watch(key, { channel, handle: b.handle, session: sid }, `${b.relay.replace(/^http/, "ws")}/c/${channel}/listen`, b.token,
+      () => loadSession(sid)?.bindings?.[channel]?.token === b.token,
+      (code) => {
+        const s = loadSession(sid);
+        if (s?.bindings[channel]?.token === b.token) { delete s.bindings[channel]; saveSession(sid, s); }
+        if (code === 4003) logEvent({ ev: "channel_deleted", channel, to: { session: sid, handle: b.handle } });
+      },
+      (msg) => {
+        if (msg.type !== "msg") return;
+        top = Math.max(top, msg.id);
+        ids.push(msg.id);
+        froms.add(msg.from);
+        flush ||= setTimeout(() => {
+          flush = undefined;
+          const batch = ids, from = [...froms];
+          ids = [];
+          froms = new Set();
+          // Tells the sender's side (receipts) and this machine's record how the wake ended.
+          deliver(sid, key, top, WAKE_TEXT(channel, b.handle), null, (state, reason) => {
+            api(bindingApi(b, channel), "POST", "receipt", { ids: batch, state, reason }, 5000).catch(() => {});
+            logEvent({ ev: state, channel, ids: batch, from, to: { session: sid, handle: b.handle }, ...(reason && { reason }) });
+          });
+        }, BATCH_MS);
+      });
+  };
+
+  const roomWatcher = (sid, m, key) => {
+    let pending;
     const check = (notice) => async () => {
       const st = await roomApi(m, "GET", "room-state").catch(() => null);
       if (!st) return "retry";
       return st.status !== 200 || st.paused || st.epoch !== notice.epoch ? "done" : "ok";
     };
-    (async () => {
-      for (let backoff = 1000; !stopped; backoff = Math.min(backoff * 2, 30000)) {
-        if (!loadRooms(sid).memberships.some((x) => roomKey(x) === roomKey(m))) break;
-        const outcome = await new Promise((resolve) => {
-          ws = new WebSocket(`${m.relay.replace(/^http/, "ws")}/c/${m.channel}/room-listen`, ["ccim", m.token]);
-          let pending, wasOpen = false, ping;
-          ws.onopen = () => { wasOpen = true; ping = setInterval(() => ws.send("ping"), 30000); };
-          ws.onmessage = ({ data }) => {
-            if (data === "pong") return;
-            let n;
-            try { n = JSON.parse(data); } catch { return; }
-            if (n.type !== "room-wake") return;
-            // A burst of calls wakes once.
-            if (!pending || n.seq > pending.seq) pending = n;
-            setTimeout(() => { const p = pending; pending = undefined; if (p) deliver(sid, key, p.seq, ROOM_WAKE_TEXT(m, p.epoch), check(p)); }, BATCH_MS);
-          };
-          ws.onerror = () => {};
-          ws.onclose = ({ code }) => { clearInterval(ping); resolve({ code, wasOpen }); };
-        });
-        daemonLog({ ev: "closed", channel, handle: b.handle, session: sid, code: outcome.code, wasOpen: outcome.wasOpen, stopped });
-        if (stopped) break;
-        if (outcome.code === 4001 || outcome.code === 4003) {
-          dropMembership((x) => roomKey(x) === roomKey(m), sid);
-          break;
-        }
-        if (outcome.wasOpen) backoff = 1000;
-        await sleep(outcome.code === 4002 ? 5000 : backoff);
-      }
-      watchers.delete(key);
-    })();
-    return { stop: () => { stopped = true; try { ws?.close(1000); } catch {} } };
+    return watch(key, { channel: m.channel, room: m.room, handle: m.handle, session: sid }, `${m.relay.replace(/^http/, "ws")}/c/${m.channel}/room-listen`, m.token,
+      () => loadRooms(sid).memberships.some((x) => roomKey(x) === roomKey(m)),
+      () => dropMembership((x) => roomKey(x) === roomKey(m), sid),
+      (n) => {
+        if (n.type !== "room-wake") return;
+        // A burst of calls wakes once.
+        if (!pending || n.seq > pending.seq) pending = n;
+        setTimeout(() => { const p = pending; pending = undefined; if (p) deliver(sid, key, p.seq, ROOM_WAKE_TEXT(m, p.epoch), check(p)); }, BATCH_MS);
+      });
   };
 
   for (;;) {
@@ -527,7 +529,8 @@ async function runDaemon() {
       if (!s) continue;
       stopLegacy([readJson(roomsFile(m.session), {}).wake?.pid].filter(Boolean));
       if (!(await reachable(m.session, s))) continue;
-      want.set(`r:${m.session}:${roomKey(m)}`, () => roomWatcher(m.session, m));
+      const key = `r:${m.session}:${roomKey(m)}`;
+      want.set(key, () => roomWatcher(m.session, m, key));
     }
     for (const [key, w] of watchers) if (!want.has(key)) { w.stop(); watchers.delete(key); }
     for (const [key, start] of want) if (!watchers.has(key)) watchers.set(key, start());
