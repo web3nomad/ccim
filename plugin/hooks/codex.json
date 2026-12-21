@@ -1,12 +1,12 @@
 {
-  "description": "Keep this Codex thread reachable: join the auto-join channel once a person has typed, announce messages held back at the end of a turn, tell the relay a human is present. No SessionEnd hook: a Codex thread stays reachable after its session ends.",
+  "description": "ccim's Codex hooks: record the thread and keep the daemon running (start), hand waiting messages to the turn or join the auto-join channel once a person typed (prompt), mark the end of a turn (stop). No SessionEnd hook: a Codex thread stays reachable after its session ends.",
   "hooks": {
     "SessionStart": [
       {
         "hooks": [
           {
             "type": "command",
-            "command": "\"${CLAUDE_PLUGIN_ROOT}/bin/ccim\" hook start",
+            "command": "\"${CLAUDE_PLUGIN_ROOT}/bin/ccim\" hook start --client codex",
             "timeout": 5
           }
         ]
@@ -17,7 +17,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "\"${CLAUDE_PLUGIN_ROOT}/bin/ccim\" hook prompt",
+            "command": "\"${CLAUDE_PLUGIN_ROOT}/bin/ccim\" hook prompt --client codex",
             "timeout": 5
           }
         ]
@@ -28,8 +28,8 @@
         "hooks": [
           {
             "type": "command",
-            "command": "\"${CLAUDE_PLUGIN_ROOT}/bin/ccim\" hook stop",
-            "timeout": 10
+            "command": "\"${CLAUDE_PLUGIN_ROOT}/bin/ccim\" hook stop --client codex",
+            "timeout": 5
           }
         ]
       }

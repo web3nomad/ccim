@@ -6,14 +6,14 @@ import { test, before, after } from "node:test";
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import { createServer } from "node:net";
-import { mkdtempSync, rmSync, readFileSync, writeFileSync, existsSync, chmodSync, statSync } from "node:fs";
+import { mkdtempSync, rmSync, readFileSync, writeFileSync, existsSync, chmodSync, statSync, readdirSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 import { randomBytes } from "node:crypto";
 
 const RELAY_DIR = join(dirname(fileURLToPath(import.meta.url)), "..");
-const CLI = join(RELAY_DIR, "..", "plugin", "bin", "ccim");
+const CLI = join(RELAY_DIR, "..", "app", "ccim.js");
 const PORT = 22000 + Math.floor(Math.random() * 1000);
 const INSPECTOR = 32000 + Math.floor(Math.random() * 1000);
 const BASE = `http://localhost:${PORT}`;
@@ -42,7 +42,7 @@ before(async () => {
 
 after(() => {
   for (const s of sockets) s.server.close();
-  for (const home of [HOME, HOME2]) spawnSync(process.execPath, [CLI, "daemon", "stop"], { env: { ...base, CCIM_HOME: home, CCIM_SESSION: "x" }, encoding: "utf8" });
+  for (const home of [HOME, HOME2]) spawnSync(process.execPath, [CLI, "daemon", "stop"], { env: { ...base, CCIM_HOME: home, CCIM_SERVICE: "none", CCIM_SESSION: "x" }, encoding: "utf8" });
   relay?.kill();
   rmSync(work, { recursive: true, force: true });
 });
@@ -63,7 +63,7 @@ function fakeInbox(name) {
 
 const base = {
   ...process.env,
-  CCIM_HOME: HOME,
+  CCIM_HOME: HOME, CCIM_SERVICE: "none",
   CCIM_RELAY: BASE,
   CCIM_SCAN_MS: "300",
   CCIM_RETRY_MS: "300,300",
@@ -80,7 +80,7 @@ const base = {
 };
 const env = (session, extra = {}) => ({ ...base, CCIM_SESSION: session, CCIM_HOST: "claude", ...extra });
 const run = (session, args, extra, input) => spawnSync(process.execPath, [CLI, ...args], { env: env(session, extra), encoding: "utf8", input });
-const hook = (session, event, extra, body = {}) => run(session, ["hook", event], extra, JSON.stringify({ session_id: session, cwd: "/work/" + session, ...body }));
+const hook = (session, event, extra, body = {}) => run(session, ["hook", event, "--client", extra?.CCIM_HOST || "claude"], extra, JSON.stringify({ session_id: session, cwd: "/work/" + session, ...body }));
 const state = (session, home = HOME) => JSON.parse(readFileSync(join(home, "sessions", `${session}.json`), "utf8"));
 const track = async (session, id) => JSON.parse(run(session, ["track", String(id), "--json"]).stdout);
 const idOf = (out) => Number(out.match(/#(\d+)/)[1]);
@@ -106,7 +106,7 @@ test("receipts: queued, then received when the session took the wake, then read;
   assert.match(out.stdout, new RegExp(`#${id} -> team/alice: received`));
   assert.ok(await until(() => alice.posts.length === 1), "one wake");
   run("alice", ["inbox"]);
-  assert.equal((await track("bob", id))[0].state, "read");
+  assert.ok(await until(async () => (await track("bob", id))[0].state === "read"), "read once the daemon told the relay");
   // Receipts belong to the sender: alice cannot look up bob's message.
   assert.match(run("alice", ["track", String(id)]).stdout, /no receipt found/);
 });
@@ -193,6 +193,8 @@ test("a Codex thread ccim's hooks never saw is woken while Codex records it as a
   const res = await fetch(`${BASE}/c/team/join`, { method: "POST", headers: { "content-type": "application/json", "x-ccim-secret": SECRET }, body: JSON.stringify({ handle: "old-codex" }) }).then((r) => r.json());
   const TID = "01a289ea-e7f9-7411-83e2-586a000fc79c";
   writeFileSync(join(HOME, "sessions", `${TID}.json`), JSON.stringify({ relay: BASE, channel: "team", handle: "old-codex", token: res.token, host: "codex", listenerPid: 999999 }));
+  // Installing ccim 0.9 moves it to the new layout.
+  assert.equal(run("x", ["setup", "--here"], { CCIM_CLAUDE_DIR: join(work, "claude-home") }).status, 0);
   const { DatabaseSync } = await import("node:sqlite");
   const db = new DatabaseSync(base.CCIM_CODEX_STATE);
   db.exec("create table threads (id text, name text, title text, cwd text, updated_at integer, source text, archived integer)");
@@ -206,37 +208,27 @@ test("a Codex thread ccim's hooks never saw is woken while Codex records it as a
 test("inbox --peek leaves messages unread; what a session read can be shown again", async () => {
   const id = idOf(run("bob", ["send", "alice", "remember this"]).stdout);
   const peek = run("alice", ["inbox", "--peek"]).stdout;
-  assert.match(peek, /left unread \(--peek\)[\s\S]*remember this/);
+  assert.match(peek, /left unread, --peek\)[\s\S]*remember this/);
   assert.match(run("alice", ["inbox", "--peek"]).stdout, /remember this/, "still unread");
   assert.notEqual((await track("bob", id))[0].state, "read");
   assert.match(run("alice", ["inbox"]).stdout, /remember this/);
   assert.match(run("alice", ["inbox"]).stdout, /no new messages/);
-  assert.equal((await track("bob", id))[0].state, "read");
+  assert.ok(await until(async () => (await track("bob", id))[0].state === "read"));
 
   // Read, gone from the relay, but kept here.
   const again = run("alice", ["show", String(id)]).stdout;
-  assert.match(again, /you already read in channel "team", shown again[\s\S]*from bob[\s\S]*remember this/);
+  assert.match(again, /already read \(shown again\) message\(s\) in channel "team"[\s\S]*from bob[\s\S]*remember this/);
   assert.match(run("alice", ["show"]).stdout, /remember this/, "the last ones");
   assert.match(run("alice", ["show", "99999"]).stdout, /has not read #99999/);
   assert.match(run("bob", ["show", String(id)]).stdout, /has not read/, "only the session that read it");
-  const file = join(HOME, "read", "alice.jsonl");
-  assert.equal(statSync(file).mode & 0o777, 0o600);
+  const cur = join(HOME, "mail", "alice", "cur");
+  for (const f of readdirSync(cur)) assert.equal(statSync(join(cur, f)).mode & 0o777, 0o600);
 
-  // The Claude Code stop hook hands messages over; they are kept too.
-  const id2 = idOf(run("bob", ["send", "alice", "handed over at turn end"]).stdout);
-  const stop = hook("alice", "stop", { CLAUDE_CODE_MESSAGING_SOCKET: alice.path, CLAUDE_CODE_MESSAGING_TOKEN: "t-alice" });
-  assert.match(stop.stderr, /handed over at turn end/);
-  assert.match(run("alice", ["show", String(id2)]).stdout, /handed over at turn end/);
+  // The prompt hook hands messages over; they are kept too.
+  const id2 = idOf(run("bob", ["send", "alice", "handed over by the prompt hook"]).stdout);
+  assert.ok(await until(() => existsSync(join(HOME, "mail", "alice", "new", `m.team.${id2}.json`))));
+  const p = hook("alice", "prompt", { CLAUDE_CODE_MESSAGING_SOCKET: alice.path, CLAUDE_CODE_MESSAGING_TOKEN: "t-alice" }, { prompt: "hi" });
+  assert.match(JSON.parse(p.stdout).hookSpecificOutput.additionalContext, /handed over by the prompt hook/);
+  assert.match(run("alice", ["show", String(id2)]).stdout, /handed over by the prompt hook/);
 });
 
-test("an older ccim rewriting the session file with one channel does not lose the others", async () => {
-  run("multi", ["join", "team/multi", "--secret", SECRET]);
-  run("multi", ["join", "other/multi", "--secret", SECRET]);
-  const s = state("multi");
-  // What 0.6.x writes on `ccim join other/multi`: one channel, no v:2.
-  const b = s.bindings.other;
-  writeFileSync(join(HOME, "sessions", "multi.json"), JSON.stringify({ host: "claude", channel: "other", relay: b.relay, handle: b.handle, token: b.token }));
-  const who = JSON.parse(run("multi", ["whoami", "--json"]).stdout);
-  assert.deepEqual(Object.keys(who.channels).sort(), ["other", "team"]);
-  assert.match(run("bob", ["send", "multi", "still here?"]).stdout, /#\d+ -> multi/, "team binding still works");
-});

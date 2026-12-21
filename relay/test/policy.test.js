@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { validateCimd, redirectAllowed, grantedScope, serverMetadata } from "../src/policy.js";
-import { settings } from "../src/util.js";
+import { settings, bindingAllowed } from "../src/util.js";
 import { handleMcp } from "../src/mcp.js";
 
 const prod = { issuer: "https://ccim.web3nomad.com", redirectHosts: ["chatgpt.com"] };
@@ -91,4 +91,18 @@ test("with OAuth off, the ccim_* tools are hidden and refuse, the probe still wo
   assert.deepEqual((await post({ jsonrpc: "2.0", id: 1, method: "tools/list" })).result.tools.map((t) => t.name), ["ccim_probe"]);
   assert.equal((await post({ jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "ccim_send", arguments: {} } })).error.code, -32602);
   assert.equal((await post({ jsonrpc: "2.0", id: 3, method: "tools/call", params: { name: "ccim_probe", arguments: {} } })).result.structuredContent.ok, true);
+});
+
+test("MCP bindings: exact names, a whole channel, or any name", () => {
+  const env = { OAUTH_ISSUER: "https://ccim.web3nomad.com", OAUTH_ENC_KEY: KEY, OAUTH_REDIRECT_HOSTS: "chatgpt.com", AUTH: {} };
+  const exact = settings({ ...env, MCP_ALLOWED_BINDINGS: "xd-bridge/xd-dot" });
+  assert.ok(bindingAllowed(exact, "xd-bridge", "xd-dot"));
+  assert.ok(!bindingAllowed(exact, "xd-bridge", "grok"));
+  const channel = settings({ ...env, MCP_ALLOWED_BINDINGS: "xd-bridge/*" });
+  assert.equal(channel.ready, true);
+  assert.ok(bindingAllowed(channel, "xd-bridge", "grok"));
+  assert.ok(!bindingAllowed(channel, "team", "grok"));
+  const any = settings({ ...env, MCP_ALLOWED_BINDINGS: "*" });
+  assert.equal(any.ready, true);
+  assert.ok(bindingAllowed(any, "team", "gemini"));
 });

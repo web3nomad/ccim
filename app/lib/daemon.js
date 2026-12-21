@@ -1,0 +1,309 @@
+"use strict";
+// The daemon: one process per machine, the only receiver. It keeps a WebSocket per channel binding and per room
+// membership of every session it can wake, puts what arrives into that session's mail folder, and wakes the session
+// with a notice that carries no text. It also does what the hooks leave to it: telling the relay what was read and
+// when a person typed, and fetching what focus mode held back once a turn ends.
+//
+// On a machine where ccim is installed it runs as a service (launchd, systemd); elsewhere hooks and commands start
+// it. A newer daemon replaces an older one; the service's daemon replaces any other.
+const crypto = require("crypto");
+const { spawn } = require("child_process");
+const { fs, path, HOME, VERSION, T, readJson, writeJson, alive, sleep, newer, logEvent, daemonLog, cleanEnv } = require("./base");
+const { allSessions, loadSession, saveSession, bindingApi, bindingsOf, api } = require("./sessions");
+const { codexThreads, socketAlive, wake, WAKE_TEXT } = require("./clients");
+const { allMemberships, loadRooms, roomKey, roomApi, dropMembership } = require("./rooms");
+const mail = require("./mail");
+
+const DAEMON = path.join(HOME, "daemon.json");
+const DAEMON_LOCK = path.join(HOME, "daemon.lock");
+const ENTRY = path.join(__dirname, "..", "ccim.js");
+
+const running = () => { const d = readJson(DAEMON, null); return d && alive(d.pid) ? d : null; };
+
+// Makes sure a daemon of this version or newer runs. Returns true, or "deferred" inside Codex's sandbox (a process
+// started there could not reach the network or run `codex queue`; the hooks, which run outside it, start it).
+function ensureDaemon() {
+  if (process.env.CODEX_SANDBOX) return "deferred";
+  const d = running();
+  if (d && !newer(VERSION, d.version)) return true;
+  if (require("./service").restart()) return true;
+  fs.mkdirSync(HOME, { recursive: true, mode: 0o700 });
+  spawn(process.execPath, [ENTRY, "daemon", "run"], { detached: true, stdio: "ignore", env: cleanEnv() }).unref();
+  return true;
+}
+
+function takeLock(service) {
+  for (let i = 0; i < 2; i++) {
+    try {
+      fs.mkdirSync(HOME, { recursive: true, mode: 0o700 });
+      fs.writeFileSync(DAEMON_LOCK, String(process.pid), { flag: "wx", mode: 0o600 });
+      return true;
+    } catch {
+      const pid = Number(fs.readFileSync(DAEMON_LOCK, "utf8") || 0);
+      if (alive(pid) && pid !== process.pid) {
+        const d = readJson(DAEMON, null);
+        const older = d?.pid === pid && newer(VERSION, d.version);
+        // The service's daemon takes over from a daemon a hook started, unless that one is newer.
+        const yields = service && d?.pid === pid && !d.service && !newer(d.version, VERSION);
+        if (older || yields) { try { process.kill(pid); } catch {} return waitLock(pid, service); }
+        return false;
+      }
+      fs.rmSync(DAEMON_LOCK, { force: true });
+    }
+  }
+  return false;
+}
+async function waitLock(pid, service) {
+  for (let i = 0; i < 50 && alive(pid); i++) await sleep(100);
+  fs.rmSync(DAEMON_LOCK, { force: true });
+  return takeLock(service);
+}
+
+// One WebSocket to the relay, until it closes. Resolves with { code, wasOpen }. A connection that does not open
+// within CONNECT_MS, or stops answering pings, counts as closed (1006) even if no close ever arrives: a network
+// drop can leave either hanging forever, and the watcher would then never reconnect.
+const connect = (url, token, label, onMessage, conn) =>
+  new Promise((resolve) => {
+    let wasOpen = false, ping, lastPong = Date.now(), done = false;
+    const finish = (code) => {
+      if (done) return;
+      done = true;
+      clearTimeout(opening);
+      clearInterval(ping);
+      try { conn.ws.close(); } catch {}
+      daemonLog({ ev: "closed", ...label, code, wasOpen });
+      resolve({ code, wasOpen });
+    };
+    const ws = (conn.ws = new WebSocket(url, ["ccim", token]));
+    const opening = setTimeout(() => finish(1006), T.CONNECT_MS);
+    ws.onopen = () => {
+      wasOpen = true;
+      clearTimeout(opening);
+      daemonLog({ ev: "open", ...label });
+      ping = setInterval(() => {
+        if (Date.now() - lastPong > 2.5 * T.PING_MS) return finish(1006);
+        try { ws.send("ping"); } catch {}
+      }, T.PING_MS);
+    };
+    ws.onmessage = ({ data }) => {
+      lastPong = Date.now();
+      if (data === "pong") return;
+      let msg;
+      try { msg = JSON.parse(data); } catch { return; }
+      onMessage(msg);
+    };
+    ws.onerror = () => {};
+    ws.onclose = ({ code }) => finish(code);
+  });
+
+// The messages a binding has unread on the relay, focus-held ones included, into the mail folder. Returns how many
+// were new here. Used when a turn ends (what focus mode held back) and by `ccim inbox`.
+async function syncFromRelay(sid, s = loadSession(sid)) {
+  let added = 0;
+  for (const b of bindingsOf(s)) {
+    const res = await api(b, "GET", "inbox?all=1", null, 5000).catch(() => null);
+    if (res?.status === 401) { require("./sessions").dropBinding(sid, b.channel, b.token); mail.dropChannel(sid, b.channel); continue; }
+    for (const m of res?.messages || []) if (mail.store(sid, msgItem(b, m))) added++;
+  }
+  return added;
+}
+const msgItem = (b, m) => ({ kind: "msg", channel: b.channel, handle: b.handle, id: m.id, from: m.from, to: m.to, urgent: !!m.urgent, ts: m.ts, text: m.text });
+
+async function runDaemon(args = []) {
+  const service = args.includes("--service");
+  if (!(await takeLock(service))) return;
+  writeJson(DAEMON, { pid: process.pid, version: VERSION, file: ENTRY, service, startedAt: Date.now() });
+  const release = () => {
+    if (readJson(DAEMON, null)?.pid === process.pid) fs.rmSync(DAEMON, { force: true });
+    if (fs.existsSync(DAEMON_LOCK) && Number(fs.readFileSync(DAEMON_LOCK, "utf8")) === process.pid) fs.rmSync(DAEMON_LOCK, { force: true });
+  };
+  process.on("SIGTERM", () => { release(); process.exit(0); });
+  process.on("exit", release);
+  daemonLog({ ev: "started", version: VERSION, service });
+
+  const watchers = new Map(); // key -> { id, stop }
+  const sockets = new Map(); // socket path -> { ok, at }
+  const woken = new Map(); // session -> Set of mail item names it was woken for
+  const timers = new Map(); // session -> pending wake timer
+  const seen = new Map(); // `${session}:turn|human` -> marker time handled
+
+  // When a session was last active. For a Codex thread, Codex's own record counts too: it is kept whether or not
+  // ccim's hooks run (Codex runs them only once it trusts this plugin).
+  let threads = new Map();
+  const lastActive = (sid, s) => Math.max(s.seenAt || 0, s.host === "codex" ? (threads.get(sid)?.updated_at || 0) * 1000 : 0);
+  const reachable = async (sid, s) => {
+    if (s.host === "codex") return !threads.get(sid)?.archived && Date.now() - lastActive(sid, s) < T.CODEX_IDLE_MS;
+    const sock = s.inbox?.socket;
+    if (!sock) return false;
+    const c = sockets.get(sock);
+    if (c && Date.now() - c.at < 15000) return c.ok;
+    const ok = await socketAlive(sock);
+    sockets.set(sock, { ok, at: Date.now() });
+    return ok;
+  };
+
+  // Wakes a session for the items in its mail folder it was not woken for yet: once per burst, retried with
+  // backoff when the session does not take the notice. The sender's side hears how it went (receipts).
+  const scheduleWake = (sid, delay = T.BATCH_MS) => {
+    if (timers.has(sid)) return;
+    timers.set(sid, setTimeout(() => { timers.delete(sid); doWake(sid, 0).catch(() => {}); }, delay));
+  };
+  const doWake = async (sid, tries) => {
+    const s = loadSession(sid);
+    if (!s) return;
+    const done = woken.get(sid) || new Set();
+    let fresh = mail.pending(sid).filter((it) => !done.has(it.name));
+    // A room call is void once the room was paused, resumed or reopened.
+    for (const it of fresh.filter((x) => x.kind === "room")) {
+      const m = loadRooms(sid).memberships.find((x) => roomKey(x) === `${it.channel}/${it.room}`);
+      const st = m && (await roomApi(m, "GET", "room-state", null, 5000).catch(() => null));
+      if (st && st.status === 200 && !st.paused && st.epoch === it.epoch) continue;
+      if (!m || st) { mail.drop(sid, it); fresh = fresh.filter((x) => x !== it); }
+    }
+    if (!fresh.length || !(await reachable(sid, s))) return;
+    const msgs = fresh.filter((x) => x.kind === "msg");
+    const what = [
+      ...[...new Set(msgs.map((x) => x.channel))].map((c) => `new message(s) in channel "${c}" for "${msgs.find((x) => x.channel === c).handle}"`),
+      ...fresh.filter((x) => x.kind === "room").map((x) => `you were called in room "${x.room}" (channel "${x.channel}")`),
+    ].join("; ");
+    const r = await wake(s, sid, WAKE_TEXT(what));
+    if (r.state === "failed") daemonLog({ ev: "wake-failed", session: sid, try: tries + 1, reason: r.reason });
+    if (r.state === "failed" && tries < T.RETRY_MS.length) {
+      timers.set(sid, setTimeout(() => { timers.delete(sid); doWake(sid, tries + 1).catch(() => {}); }, T.RETRY_MS[tries]));
+      return;
+    }
+    // Woken (or given up): the items are handed over by the session's next turn, whoever starts it.
+    for (const it of fresh) done.add(it.name);
+    woken.set(sid, done);
+    daemonLog({ ev: "wake", session: sid, state: r.state, items: fresh.length });
+    for (const c of new Set(msgs.map((x) => x.channel))) {
+      const ids = msgs.filter((x) => x.channel === c).map((x) => x.id);
+      const b = s.bindings[c];
+      if (b) api(bindingApi(b, c), "POST", "receipt", { ids, state: r.state, reason: r.state === "received" ? undefined : r.reason }, 5000).catch(() => {});
+      logEvent({ ev: r.state, channel: c, ids, from: [...new Set(msgs.filter((x) => x.channel === c).map((x) => x.from))], to: { session: sid, handle: b?.handle }, ...(r.state !== "received" && r.reason && { reason: r.reason }) });
+    }
+  };
+
+  // Reconnects with backoff until the watcher is stopped, `still()` says it is no longer wanted, or the relay says
+  // the membership is gone (4001: taken over or left; 4003: channel deleted), which `gone(code)` handles.
+  const watch = (key, label, url, token, still, gone, onMessage) => {
+    const conn = { stopped: false, ws: null };
+    const id = Symbol(key);
+    (async () => {
+      for (let backoff = 1000; !conn.stopped; backoff = Math.min(backoff * 2, 30000)) {
+        if (!still()) break;
+        const outcome = await connect(url, token, label, onMessage, conn);
+        if (conn.stopped) break;
+        if (outcome.code === 4001 || outcome.code === 4003) { gone(outcome.code); break; }
+        if (outcome.wasOpen) backoff = 1000;
+        await sleep(outcome.code === 4002 ? 5000 : backoff);
+      }
+      if (watchers.get(key)?.id === id) watchers.delete(key);
+    })().catch(() => { if (watchers.get(key)?.id === id) watchers.delete(key); });
+    return { id, stop: () => { conn.stopped = true; try { conn.ws?.close(1000); } catch {} } };
+  };
+
+  // One connection per binding: a binding that changes (taken over by name, renamed, joined again) is a new binding.
+  const channelWatcher = (sid, channel, key, b) =>
+    watch(key, { channel, handle: b.handle, session: sid }, `${b.relay.replace(/^http/, "ws")}/c/${channel}/listen?v=${VERSION}`, b.token,
+      () => loadSession(sid)?.bindings?.[channel]?.token === b.token,
+      (code) => {
+        const s = loadSession(sid);
+        if (s?.bindings[channel]?.token === b.token) { delete s.bindings[channel]; saveSession(sid, s); }
+        mail.dropChannel(sid, channel);
+        if (code === 4003) logEvent({ ev: "channel_deleted", channel, to: { session: sid, handle: b.handle } });
+      },
+      (msg) => {
+        if (msg.type !== "msg") return;
+        if (mail.store(sid, msgItem(bindingApi(b, channel), msg))) scheduleWake(sid);
+      });
+
+  const roomWatcher = (sid, m, key) =>
+    watch(key, { channel: m.channel, room: m.room, handle: m.member, session: sid }, `${m.relay.replace(/^http/, "ws")}/c/${m.channel}/room-listen`, m.token,
+      () => loadRooms(sid).memberships.some((x) => roomKey(x) === roomKey(m)),
+      () => dropMembership((x) => roomKey(x) === roomKey(m), sid),
+      (n) => {
+        if (n.type !== "room-wake") return;
+        // A call replaces older calls of the same room that were not handed over yet.
+        for (const it of mail.pending(sid)) if (it.kind === "room" && it.channel === m.channel && it.room === m.room && it.seq < n.seq) mail.drop(sid, it);
+        if (mail.store(sid, { kind: "room", channel: m.channel, room: m.room, member: m.member, seq: n.seq, epoch: n.epoch })) scheduleWake(sid);
+      });
+
+  // What the hooks left for the daemon: read messages to ack, a person typing, a turn that ended.
+  const housekeeping = async (sid, s) => {
+    for (const [channel, ids] of Object.entries(mail.acks(sid))) {
+      const b = s.bindings[channel];
+      if (!b) { mail.clearAcks(sid, channel, ids); continue; }
+      const res = await api(bindingApi(b, channel), "POST", "ack", { ids }, 5000).catch(() => null);
+      if (res && (res.status === 200 || res.status === 401)) {
+        const from = mail.ackSenders(sid, channel, ids);
+        mail.clearAcks(sid, channel, ids);
+        if (res.status === 200) logEvent({ ev: "read", channel, ids, from, to: { session: sid, handle: b.handle } });
+      }
+    }
+    const human = mail.marked(sid, "human");
+    if (human > (seen.get(`${sid}:human`) || 0)) {
+      seen.set(`${sid}:human`, human);
+      await Promise.all([
+        ...bindingsOf(s).map((b) => api(b, "POST", "human", {}, 5000).catch(() => {})),
+        ...loadRooms(sid).memberships.map((m) => roomApi(m, "POST", "room-human", {}, 5000).catch(() => {})),
+      ]);
+    }
+    const turn = mail.marked(sid, "turn");
+    if (turn > (seen.get(`${sid}:turn`) || 0)) {
+      seen.set(`${sid}:turn`, turn);
+      if (await syncFromRelay(sid, s)) scheduleWake(sid, 0);
+    }
+  };
+
+  // At start, markers from before count as handled.
+  for (const sid of mail.sessionsWithMail()) for (const w of ["turn", "human"]) seen.set(`${sid}:${w}`, mail.marked(sid, w));
+
+  let tidied = 0, checked = 0;
+  for (;;) {
+    if (readJson(DAEMON, null)?.pid !== process.pid) break;
+    if (Date.now() - tidied > T.TIDY_MS) {
+      tidied = Date.now();
+      await require("./tidy").tidy(false).catch(() => {});
+      for (const sid of mail.sessionsWithMail()) { try { mail.prune(sid); } catch {} }
+    }
+    if (Date.now() - checked > T.UPDATE_CHECK_MS) {
+      checked = Date.now();
+      require("./install").checkLatest().catch(() => {});
+    }
+    const want = new Map();
+    const hosts = new Map();
+    const sessions = allSessions();
+    threads = codexThreads(sessions.filter(([, s]) => s.host === "codex").map(([sid]) => sid));
+    for (const [sid, s] of sessions) {
+      await housekeeping(sid, s).catch(() => {});
+      if (s.host !== "codex" && !s.inbox?.socket) continue;
+      hosts.set(sid, s);
+      if (!(await reachable(sid, s))) continue;
+      for (const [channel, b] of Object.entries(s.bindings)) {
+        const key = `c:${sid}:${channel}:${crypto.createHash("sha256").update(String(b.token)).digest("hex").slice(0, 12)}`;
+        want.set(key, () => channelWatcher(sid, channel, key, b));
+      }
+      // Items that arrived while the session could not be woken.
+      if (mail.pending(sid).some((it) => !woken.get(sid)?.has(it.name))) scheduleWake(sid);
+    }
+    for (const m of allMemberships()) {
+      const s = hosts.get(m.session);
+      if (!s || !(await reachable(m.session, s))) continue;
+      const key = `r:${m.session}:${roomKey(m)}`;
+      want.set(key, () => roomWatcher(m.session, m, key));
+    }
+    for (const [key, w] of watchers) if (!want.has(key)) { w.stop(); watchers.delete(key); }
+    for (const [key, start] of want) if (!watchers.has(key)) watchers.set(key, start());
+    // Forget wakes for items that were handed over.
+    for (const [sid, done] of woken) {
+      const names = new Set(mail.pending(sid).map((it) => it.name));
+      for (const n of done) if (!names.has(n)) done.delete(n);
+    }
+    await sleep(T.SCAN_MS);
+  }
+  for (const w of watchers.values()) w.stop();
+  process.exit(0);
+}
+
+module.exports = { ensureDaemon, runDaemon, running, syncFromRelay, msgItem, DAEMON };

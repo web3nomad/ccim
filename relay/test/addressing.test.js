@@ -14,7 +14,7 @@ import { fileURLToPath } from "node:url";
 import { randomBytes, randomUUID } from "node:crypto";
 
 const RELAY_DIR = join(dirname(fileURLToPath(import.meta.url)), "..");
-const CLI = join(RELAY_DIR, "..", "plugin", "bin", "ccim");
+const CLI = join(RELAY_DIR, "..", "app", "ccim.js");
 const PORT = 21000 + Math.floor(Math.random() * 1000);
 const INSPECTOR = 31000 + Math.floor(Math.random() * 1000);
 const BASE = `http://localhost:${PORT}`;
@@ -82,7 +82,7 @@ function fakeInbox(name) {
 
 const base = {
   ...process.env,
-  CCIM_HOME: HOME,
+  CCIM_HOME: HOME, CCIM_SERVICE: "none",
   CCIM_RELAY: BASE,
   CCIM_SCAN_MS: "300",
   CCIM_CLAUDE: FAKE_CLAUDE,
@@ -100,7 +100,7 @@ const base = {
 };
 const env = (session, extra = {}) => ({ ...base, CCIM_SESSION: session, CCIM_HOST: "claude", ...extra });
 const run = (session, args, extra, input) => spawnSync(process.execPath, [CLI, ...args], { env: env(session, extra), encoding: "utf8", input });
-const hook = (session, event, extra, body = {}) => run(session, ["hook", event], extra, JSON.stringify({ session_id: session, cwd: "/work/" + session, ...body }));
+const hook = (session, event, extra, body = {}) => run(session, ["hook", event, "--client", extra?.CCIM_HOST || "claude"], extra, JSON.stringify({ session_id: session, cwd: "/work/" + session, ...body }));
 const state = (session) => JSON.parse(readFileSync(join(HOME, "sessions", `${session}.json`), "utf8"));
 const codexCalls = () => (existsSync(CODEX_LOG) ? readFileSync(CODEX_LOG, "utf8").trim().split("\n").filter(Boolean) : []);
 async function until(cond, ms = 15000) {
@@ -139,7 +139,7 @@ test("the sender is the innermost session: Codex started from a Claude Code shel
     return JSON.parse(r.stdout);
   };
   // shell 300 <- codex 200 <- zsh 150 <- claude 100
-  assert.deepEqual(who("300 200 /bin/zsh\n200 150 codex\n150 100 /bin/zsh\n100 1 claude\n"), { session: "codex-inner", client: "codex", channels: {} });
+  assert.deepEqual(who("300 200 /bin/zsh\n200 150 codex\n150 100 /bin/zsh\n100 1 claude\n"), { session: "codex-inner", client: "codex", version: JSON.parse(readFileSync(join(RELAY_DIR, "..", "app", "package.json"), "utf8")).version, channels: {} });
   // shell 300 <- claude 200 <- zsh 150 <- codex 100: a Claude Code started from Codex is Claude Code.
   assert.deepEqual(who("300 200 /bin/zsh\n200 150 claude\n150 100 /bin/zsh\n100 1 /Users/x/.codex/bin/codex-code-mode-host\n").session, "claude-outer");
   // No process list (Codex's sandbox): the sandbox marker decides.
@@ -164,10 +164,8 @@ test("auto-join: a session joins the channel by itself under its own name, never
   assert.ok(!existsSync(join(HOME, "sessions", `${V7A}.json`)), "not at start");
   hook(V7A, "prompt", { CCIM_HOST: "codex" }, { prompt: "hello" });
   assert.equal(state(V7A).bindings["team-a"].handle, codexName(V7A));
-  // The hook of a Codex thread has no thread id in its environment: its parent process says it is Codex.
-  const ps = join(work, "ps-hook.txt");
-  writeFileSync(ps, "300 200 /bin/sh\n200 100 codex\n100 1 /sbin/launchd\n");
-  const r = spawnSync(process.execPath, [CLI, "hook", "stop"], { env: { ...base, CCIM_FAKE_PS: ps, CCIM_FAKE_PID: "300" }, input: JSON.stringify({ session_id: V7B, cwd: "/work/v7b" }), encoding: "utf8" });
+  // The hook of a Codex thread has no thread id in its environment: the plugin's hook file says it is Codex.
+  const r = spawnSync(process.execPath, [CLI, "hook", "stop", "--client", "codex"], { env: base, input: JSON.stringify({ session_id: V7B, cwd: "/work/v7b" }), encoding: "utf8" });
   assert.equal(r.status, 0, r.stderr);
   assert.equal(state(V7B).host, "codex");
   assert.equal(state(V7B).bindings["team-a"].handle, codexName(V7B), "same timestamp prefix, different name");
@@ -223,7 +221,12 @@ test("a session resumed under a new id takes back a name an older ccim joined it
   assert.equal(dana.status, 0, dana.stderr);
   const st = state("dana-old");
   const b = st.bindings["team-a"];
-  writeFileSync(join(HOME, "sessions", "dana-old.json"), JSON.stringify({ relay: b.relay, channel: "team-a", handle: b.handle, token: b.token, host: "claude", wake: { socket: join(work, "gone.sock"), pid: 1 } }));
+  writeFileSync(join(HOME, "sessions", "dana-old.json"), JSON.stringify({ relay: b.relay, channel: "team-a", handle: b.handle, token: b.token, host: "claude", seenAt: Date.now(), wake: { socket: join(work, "gone.sock"), pid: 1 } }));
+  // Installing ccim 0.9 moves the old file to the new layout once.
+  const setup = run("x", ["setup", "--here"], { CCIM_CLAUDE_DIR: join(work, "claude-home") });
+  assert.equal(setup.status, 0, setup.stderr);
+  assert.equal(state("dana-old").v, 3);
+  assert.equal(state("dana-old").name, "dana");
   const sent = run("bob", ["send", "team-a/dana", "while dana was away"]);
   assert.match(sent.stdout, /queued/, sent.stdout + sent.stderr);
   // `claude --bg -n dana --resume`: a new session id, the old one no longer listed, already auto-joined with a suffix.
@@ -340,15 +343,18 @@ test("spawn: if the thread's hook runs first, it claims the name itself", async 
   assert.ok(!existsSync(join(HOME, "spawn", "early-bird.pending.json")));
 });
 
-test("a Codex turn end announces focus-held messages once, never in a loop", async () => {
+test("a Codex thread in focus mode is woken once when its turn ends, never in a loop", async () => {
   run(THREAD, ["focus", "on"], { CCIM_HOST: "codex" });
   run("bob", ["send", "team-a/fix-login", "held back"]);
   const n = () => codexCalls().filter((c) => c.startsWith("queue")).length;
   await sleep(2500);
   const before = n();
+  assert.equal(before, n(), "focus holds the wake");
   hook(THREAD, "stop", { CCIM_HOST: "codex" });
-  assert.equal(n(), before + 1, "announced once");
+  assert.ok(await until(() => n() === before + 1), "woken once the turn ended");
+  await sleep(1500);
   hook(THREAD, "stop", { CCIM_HOST: "codex" });
+  await sleep(2500);
   assert.equal(n(), before + 1, "not again for the same messages");
   assert.match(run(THREAD, ["inbox"], { CCIM_HOST: "codex" }).stdout, /held back/);
   run(THREAD, ["focus", "off"], { CCIM_HOST: "codex" });

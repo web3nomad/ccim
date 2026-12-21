@@ -1,11 +1,13 @@
 {
   "name": "ccim",
-  "owner": { "name": "web3nomad" },
+  "owner": {
+    "name": "web3nomad"
+  },
   "plugins": [
     {
       "name": "ccim",
       "description": "Let this agent session exchange messages with Claude Code and Codex sessions on other machines.",
-      "version": "0.8.6",
+      "version": "0.9.0",
       "source": "./plugin"
     }
   ]

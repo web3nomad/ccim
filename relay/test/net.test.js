@@ -13,7 +13,7 @@ import { fileURLToPath } from "node:url";
 import { randomBytes } from "node:crypto";
 
 const RELAY_DIR = join(dirname(fileURLToPath(import.meta.url)), "..");
-const CLI = join(RELAY_DIR, "..", "plugin", "bin", "ccim");
+const CLI = join(RELAY_DIR, "..", "app", "ccim.js");
 const PORT = 23000 + Math.floor(Math.random() * 1000);
 const PROXY = PORT + 1000;
 const INSPECTOR = 33000 + Math.floor(Math.random() * 1000);
@@ -82,7 +82,7 @@ function fakeInbox(name) {
 
 const base = {
   ...process.env,
-  CCIM_HOME: HOME,
+  CCIM_HOME: HOME, CCIM_SERVICE: "none",
   CCIM_RELAY: `http://127.0.0.1:${PROXY}`,
   CCIM_SCAN_MS: "300",
   CCIM_CONNECT_MS: "1500",
@@ -98,7 +98,7 @@ const base = {
 };
 const env = (session, extra = {}) => ({ ...base, CCIM_SESSION: session, CCIM_HOST: "claude", ...extra });
 const run = (session, args, extra) => spawnSync(process.execPath, [CLI, ...args], { env: env(session, extra), encoding: "utf8" });
-const hook = (session, event, extra) => spawnSync(process.execPath, [CLI, "hook", event], { env: env(session, extra), encoding: "utf8", input: JSON.stringify({ session_id: session, cwd: work }) });
+const hook = (session, event, extra) => spawnSync(process.execPath, [CLI, "hook", event, "--client", "claude"], { env: env(session, extra), encoding: "utf8", input: JSON.stringify({ session_id: session, cwd: work }) });
 async function until(cond, ms = 15000) {
   for (let t = 0; t < ms && !(await cond()); t += 100) await sleep(100);
   return cond();

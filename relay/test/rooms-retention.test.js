@@ -11,7 +11,7 @@ import { fileURLToPath } from "node:url";
 import { randomBytes } from "node:crypto";
 
 const RELAY_DIR = join(dirname(fileURLToPath(import.meta.url)), "..");
-const CLI = join(RELAY_DIR, "..", "plugin", "bin", "ccim");
+const CLI = join(RELAY_DIR, "..", "app", "ccim.js");
 const PORT = 24600 + Math.floor(Math.random() * 300);
 const INSPECTOR = 9820 + Math.floor(Math.random() * 70);
 const BASE = `http://localhost:${PORT}`;

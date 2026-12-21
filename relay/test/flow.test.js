@@ -14,7 +14,7 @@ import { fileURLToPath } from "node:url";
 import { randomBytes, createHash } from "node:crypto";
 
 const RELAY_DIR = join(dirname(fileURLToPath(import.meta.url)), "..");
-const CLI = join(RELAY_DIR, "..", "plugin", "bin", "ccim");
+const CLI = join(RELAY_DIR, "..", "app", "ccim.js");
 const PORT = 18000 + Math.floor(Math.random() * 1000);
 const BASE = `http://localhost:${PORT}`;
 const SECRET = randomBytes(24).toString("base64url");
@@ -465,7 +465,7 @@ test("existing channel API unchanged: newest join still takes over, CLI works en
 
   const home = mkdtempSync(join(tmpdir(), "ccim-cli-"));
   try {
-    const env = { ...process.env, CCIM_HOME: home, CCIM_SESSION: "flow-test", CCIM_HOST: "claude", CCIM_RELAY: BASE };
+    const env = { ...process.env, CCIM_HOME: home, CCIM_SERVICE: "none", CCIM_SESSION: "flow-test", CCIM_HOST: "claude", CCIM_RELAY: BASE };
     const run = (...args) => spawnSync(process.execPath, [CLI, ...args], { env, encoding: "utf8" });
     assert.equal(run("join", "xd-bridge/erin", "--secret", SECRET).status, 0);
     const sent = run("send", "alice", "from the cli");

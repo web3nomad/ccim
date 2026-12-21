@@ -5,14 +5,14 @@ import { test, before, after } from "node:test";
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import { createServer } from "node:net";
-import { mkdtempSync, rmSync, readFileSync, writeFileSync, existsSync, chmodSync } from "node:fs";
+import { mkdtempSync, rmSync, readFileSync, writeFileSync, existsSync, chmodSync, readdirSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 import { randomBytes } from "node:crypto";
 
 const RELAY_DIR = join(dirname(fileURLToPath(import.meta.url)), "..");
-const CLI = join(RELAY_DIR, "..", "plugin", "bin", "ccim");
+const CLI = join(RELAY_DIR, "..", "app", "ccim.js");
 const PORT = 24000 + Math.floor(Math.random() * 500);
 const INSPECTOR = 9500 + Math.floor(Math.random() * 300);
 const BASE = `http://localhost:${PORT}`;
@@ -60,7 +60,7 @@ after(() => {
 const ALICE = () => ({ CLAUDE_CODE_MESSAGING_SOCKET: `uds:${inbox.path}`, CLAUDE_CODE_MESSAGING_TOKEN: "tok-alice" });
 const env = (session, extra = {}) => ({
   ...process.env,
-  CCIM_HOME: HOME,
+  CCIM_HOME: HOME, CCIM_SERVICE: "none",
   CCIM_SESSION: session,
   CCIM_HOST: "claude",
   CCIM_RELAY: BASE,
@@ -127,8 +127,9 @@ test("a message is only recorded unless it names someone; a wake carries no text
   assert.ok(await until(() => codexCalls().length > before), "bob's Codex was queued");
   const call = codexCalls().at(-1);
   assert.match(call, /^queue --resume --thread bob-session/, "a thread nobody has open is resumed");
-  assert.match(call, /you were called in room "design" \(channel "team"\)\. Run `ccim room read team\/design --epoch \d+`/);
-  wakeEpoch = call.match(/--epoch (\d+)/)[1];
+  assert.match(call, /\[ccim\] you were called in room "design" \(channel "team"\)\. They are attached below/);
+  const box = join(HOME, "mail", "bob-session", "new");
+  wakeEpoch = String(JSON.parse(readFileSync(join(box, readdirSync(box).find((f) => f.startsWith("r."))), "utf8")).epoch);
   assert.ok(!call.includes("SECRET PLAN"), "the text never goes through the wake");
 
   const read = run("bob-session", ["room", "read", "design"], { CCIM_HOST: "codex" });
@@ -146,13 +147,13 @@ test("a wake Codex did not accept is retried, and delivered once", async () => {
   assert.equal(readFileSync(CODEX_FAILS, "utf8").trim(), "0", "both failures were retried");
   await sleep(3000);
   assert.equal(codexCalls().length, before + 1, "a delivered notice is not sent again");
-  assert.match(readFileSync(join(HOME, "codex-queue.log"), "utf8"), /bob-session failed, Error: thread unavailable/);
+  assert.match(readFileSync(join(HOME, "log", "daemon.jsonl"), "utf8"), /"ev":"wake-failed","session":"bob-session".*thread unavailable/);
   rmSync(CODEX_FAILS);
   assert.match(run("bob-session", ["room", "read", "design"], { CCIM_HOST: "codex" }).stdout, /retry me/);
 });
 
 test("a Codex thread nobody has open (after SessionEnd) is still woken", async () => {
-  assert.equal(run("bob-session", ["hook", "end"], { CCIM_HOST: "codex" }, JSON.stringify({ session_id: "bob-session" })).status, 0);
+  assert.equal(run("bob-session", ["hook", "end", "--client", "codex"], { CCIM_HOST: "codex" }, JSON.stringify({ session_id: "bob-session" })).status, 0);
   const before = codexCalls().length;
   assert.match(run("alice-session", ["room", "say", "design", "--wake", "bob", "after the exec ended"], ALICE()).stdout, /woke bob/);
   assert.ok(await until(() => codexCalls().length > before), "the waker survived SessionEnd and resumed the thread");
@@ -214,9 +215,9 @@ test("pause voids wakes already issued and refuses messages; resume does not bri
 
 test("the room counts its own no-human streak; a typed prompt in a member session resets it", async () => {
   run("bob-session", ["room", "read", "design"], { CCIM_HOST: "codex" });
-  const hook = (session, prompt, extra) => run(session, ["hook", "prompt"], extra, JSON.stringify({ session_id: session, prompt }));
+  const hook = (session, prompt, extra) => run(session, ["hook", "prompt", "--client", extra?.CCIM_HOST || "claude"], extra, JSON.stringify({ session_id: session, prompt }));
   hook("bob-session", "[ccim] you were called in room \"design\"", { CCIM_HOST: "codex" });
-  hook("alice-session", "let's continue", ALICE());
+  assert.match(hook("alice-session", "let's continue", ALICE()).stdout, /to everyone in the channel/, "the typed turn carries the waiting channel message");
   assert.equal(run("alice-session", ["room", "say", "design", "after a human typed"], ALICE()).status, 0);
 });
 
@@ -236,6 +237,6 @@ test("leaving and closing", async () => {
 });
 
 test("the channel itself is unchanged", async () => {
-  const out = run("alice-session", ["inbox"], ALICE()).stdout;
-  assert.match(out, /to everyone in the channel/);
+  assert.match(run("alice-session", ["inbox"], ALICE()).stdout, /no new messages/, "handed over once, by the prompt hook");
+  assert.match(run("alice-session", ["show"], ALICE()).stdout, /to everyone in the channel/);
 });

@@ -1,0 +1,103 @@
+"use strict";
+// Paths, settings and small helpers every part of ccim uses.
+const fs = require("fs");
+const os = require("os");
+const path = require("path");
+
+const VERSION = require("../package.json").version;
+const DEFAULT_RELAY = "https://ccim-relay.web3nomad-eth.workers.dev";
+const HOME = process.env.CCIM_HOME || path.join(os.homedir(), ".ccim");
+const CONFIG = path.join(HOME, "config.json");
+// Sessions on this machine join this channel by themselves: { "channel": "<name>", "enabled": true }. No file, no auto-join.
+const AUTOJOIN = path.join(HOME, "autojoin.json");
+const NAME = /^[a-z0-9][a-z0-9_-]{0,31}$/;
+
+const env = (name, fallback) => Number(process.env[name] || fallback);
+const T = {
+  // Wait this long after the first message so a burst wakes the session once, not once per message.
+  BATCH_MS: 2000,
+  // Retry delays of a wake the session did not accept.
+  RETRY_MS: (process.env.CCIM_RETRY_MS || "2000,10000,30000,60000,120000,300000").split(",").map(Number),
+  // The daemon looks at the session files and the mail folders this often.
+  SCAN_MS: env("CCIM_SCAN_MS", 2000),
+  PING_MS: env("CCIM_PING_MS", 30000),
+  CONNECT_MS: env("CCIM_CONNECT_MS", 20000),
+  // A Codex thread that ran nothing for this long is not kept connected (it stays a member; messages wait for it).
+  CODEX_IDLE_MS: env("CCIM_CODEX_IDLE_MS", 7 * 86400000),
+  // A session that joined only by itself and has no name of its own leaves after this long without activity.
+  PRUNE_MS: env("CCIM_PRUNE_MS", 14 * 86400000),
+  // A session that is gone (removed, ended, never saved) gives up its names once it was not seen this long.
+  GONE_MS: env("CCIM_GONE_MS", 3600000),
+  // How often the daemon looks for sessions that are gone, and for a newer ccim.
+  TIDY_MS: env("CCIM_TIDY_MS", 5 * 60000),
+  UPDATE_CHECK_MS: env("CCIM_UPDATE_CHECK_MS", 6 * 3600000),
+};
+
+const readJson = (file, fallback) => { try { return JSON.parse(fs.readFileSync(file, "utf8")); } catch { return fallback; } };
+const writeJson = (file, data) => {
+  fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
+  const tmp = `${file}.${process.pid}.tmp`;
+  fs.writeFileSync(tmp, JSON.stringify(data, null, 2), { mode: 0o600 });
+  fs.renameSync(tmp, file);
+};
+const die = (msg) => { console.error(`[ccim] ${msg}`); process.exit(1); };
+const alive = (pid) => { try { return !!pid && (process.kill(pid, 0), true); } catch { return false; } };
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const flag = (args, name) => (args.includes(name) ? args[args.indexOf(name) + 1] : undefined);
+// Codex thread ids are UUIDv7: threads started close together share the first characters, so their short form is
+// the random end. Claude Code ids are random throughout; their short form is the start, as `claude agents` shows it.
+const shortId = (host, sid) => (host === "codex" ? String(sid).replace(/-/g, "").slice(-8) : String(sid).slice(0, 8));
+const slug = (s) => String(s || "").toLowerCase().normalize("NFKD").replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 32).replace(/-+$/, "");
+const newer = (a, b) => {
+  const pa = String(a).split(".").map(Number), pb = String(b).split(".").map(Number);
+  for (let i = 0; i < 3; i++) if ((pa[i] || 0) !== (pb[i] || 0)) return (pa[i] || 0) > (pb[i] || 0);
+  return false;
+};
+
+const loadConfig = () => ({ channels: {}, ...readJson(CONFIG, {}) });
+// What this machine holds to join a channel: its secret, or a join key it got for a channel invite.
+const credOf = (config, channel) => {
+  const c = config.channels[channel] || {};
+  return c.secret ? { secret: c.secret } : c.key ? { key: c.key } : null;
+};
+const relayOf = (config = loadConfig()) => (process.env.CCIM_RELAY || config.relay || DEFAULT_RELAY).replace(/\/$/, "");
+const autoConfig = () => {
+  const a = readJson(AUTOJOIN, null);
+  return a?.enabled && a.channel ? a : null;
+};
+
+// Environment for the processes ccim starts (the daemon, Codex): never the identity of the session that started them.
+function cleanEnv(extra = {}) {
+  const e = { ...process.env };
+  for (const k of Object.keys(e)) {
+    if (/^CLAUDE_CODE_|^CLAUDECODE$|^CODEX_(THREAD_ID|SANDBOX|COMPANION)|^CCIM_(SESSION|HOST|SPAWN)$/.test(k)) delete e[k];
+  }
+  return { ...e, ...extra };
+}
+
+// Appends one JSON line to a log under HOME/log, rotating it once it is too big. Never message text or credentials.
+function appendLog(name, max, e) {
+  const file = path.join(HOME, "log", name);
+  try {
+    fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
+    if (fs.existsSync(file) && fs.statSync(file).size > max) fs.renameSync(file, `${file}.1`);
+    fs.appendFileSync(file, JSON.stringify({ ts: Date.now(), ...e }) + "\n", { mode: 0o600 });
+  } catch {}
+}
+// log/messages.jsonl: one line per event about a message between sessions on this machine: sent, received,
+// waiting, failed, read. Ids, names, sessions, times and states only.
+const MESSAGE_LOG = path.join(HOME, "log", "messages.jsonl");
+const logEvent = (e) => appendLog("messages.jsonl", 5 * 1024 * 1024, e);
+// log/daemon.jsonl: the daemon's connections, wakes and housekeeping. No tokens, no message text.
+const daemonLog = (e) => appendLog("daemon.jsonl", 2 * 1024 * 1024, e);
+const readLog = () => {
+  const lines = [];
+  for (const f of [`${MESSAGE_LOG}.1`, MESSAGE_LOG]) if (fs.existsSync(f)) lines.push(...fs.readFileSync(f, "utf8").split("\n").filter(Boolean));
+  return lines.map((l) => { try { return JSON.parse(l); } catch { return null; } }).filter(Boolean);
+};
+
+module.exports = {
+  fs, os, path, VERSION, DEFAULT_RELAY, HOME, CONFIG, AUTOJOIN, NAME, T,
+  readJson, writeJson, die, alive, sleep, flag, shortId, slug, newer,
+  loadConfig, credOf, relayOf, autoConfig, cleanEnv, logEvent, daemonLog, readLog, MESSAGE_LOG,
+};
