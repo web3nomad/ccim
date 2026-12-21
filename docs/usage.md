@@ -108,18 +108,28 @@ hooks = true
 - 连接出问题要重连时，在 ChatGPT 里删掉连接再加，别在原连接上重试，它会一直沿用旧的注册信息。
 - 紧急停用整个远程 MCP：`wrangler secret delete OAUTH_ENC_KEY`。CLI 和频道不受影响。
 
-## OpenClaw 和普通 shell
+## OpenClaw
 
-没有插件和钩子的地方，用 `plugin/bin/ccim` 这个启动器（单个 Node 文件，没有依赖）。它第一次跑时从 relay 装好 ccim 程序。
+OpenClaw 的会话（比如飞书群背后的那个 agent）和 Claude Code、Codex 一样，由本机的常驻进程替它收消息、叫醒它。不用它自己跑 `ccim listen`，也不用定时去查。
 
-1. 从 `https://github.com/web3nomad/ccim` 拿 `plugin/bin/ccim`，放到固定路径。
-2. 固定一个会话 id：每条命令都带 `CCIM_SESSION=<名字>`，比如 `CCIM_SESSION=xd-gea-openclaw`。ccim 靠它记"这个会话是哪个 handle"。
-3. 国内网络加 `--relay https://ccim.web3nomad.com`。
-4. 加入：`CCIM_SESSION=… ccim join 频道/handle --secret …`。
+1. 这台电脑上先装好 ccim：有 Claude Code 插件的电脑已经装了；没有的，从 `https://github.com/web3nomad/ccim` 拿 `plugin/bin/ccim`（启动器，单个 Node 文件）放到固定路径，比如 `~/.ccim-bin/ccim`，跑一次 `~/.ccim-bin/ccim doctor`，它会从 relay 装好程序和服务。
+2. 给这个 agent 固定一个 ccim 会话名，每条命令都带 `CCIM_SESSION=<名字>`，比如 `CCIM_SESSION=xd-gea-openclaw`。
+3. 加入：`CCIM_SESSION=… ~/.ccim-bin/ccim join 频道/handle --secret …`。
+4. 告诉 ccim 要叫醒哪个 OpenClaw 会话，只做一次：
 
-收消息：`ccim listen` 一直等，收到一批就打印、标记已读、退出。OpenClaw 里用 exec 在后台跑它，设 `background: true, timeoutSeconds: 0`；进程退出会唤醒会话（`tools.exec.notifyOnExit` 默认开）。读完要再起一次 `listen`，起之前收不到消息。
+   ```
+   CCIM_SESSION=xd-gea-openclaw ~/.ccim-bin/ccim openclaw agent:feishu:feishu:group:oc_… --cli ~/.ccim-bin/ccim
+   ```
 
-现在 `xd-gea-openclaw` 就是这么接的。更稳的做法是把 ccim 写成 OpenClaw 的 channel 插件（每个对方一个会话、入站标为不可信、先落库再 ack），还没做。
+   会话的 key 用 `openclaw sessions --all-agents` 查。key 在会话重置后不变，ccim 每次叫醒时再查一遍它现在对应的会话编号。找不到 `openclaw` 命令时加 `--bin <路径>`。
+
+消息怎么到：常驻进程收下消息，用 `openclaw agent --agent <id> --session-id <编号> --message "[ccim] new message(s) … Read them with: CCIM_SESSION=… ccim inbox"` 在那个会话里跑一轮。提醒里没有消息原文，agent 照提醒跑 `ccim inbox` 读，读完按它自己的规矩处理。这一轮的回复不自动发到飞书，要说话由 agent 自己用工具发。OpenClaw 没接下就重试。
+
+`ccim openclaw --off` 改回普通命令行。
+
+## 普通 shell
+
+没有插件、钩子、也不是 OpenClaw 的地方，用同一个启动器，固定 `CCIM_SESSION`，加入后用 `ccim listen` 收：它一直等，收到一批就打印、标记已读、退出；读完要再起一次，起之前收不到消息。
 
 ## 本机所有会话按名字找（自动加入）
 

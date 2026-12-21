@@ -4,14 +4,15 @@ const crypto = require("crypto");
 const { spawn } = require("child_process");
 const { fs, path, HOME, VERSION, NAME, AUTOJOIN, CONFIG, readJson, writeJson, die, sleep, flag, shortId, slug, loadConfig, credOf, relayOf, autoConfig, logEvent, readLog, MESSAGE_LOG, cleanEnv } = require("./base");
 const { self, needSelf, needBindings, pickBinding, loadSession, saveSession, newSession, allSessions, bindingApi, bindingsOf, dropBinding, touch, api } = require("./sessions");
-const { claimSpawn } = require("./clients");
+const { claimSpawn, openclawSessionId, findOpenclaw } = require("./clients");
 const { ensureDaemon, running, syncFromRelay, msgItem } = require("./daemon");
 const { formatItems } = require("./format");
 const mail = require("./mail");
 
-// Sessions the daemon can wake (Claude Code with an inbox socket, Codex) get their messages through the mail folder.
-// Anything else (an older Claude Code, a plain CLI such as OpenClaw) runs `ccim listen` itself.
-const wakeable = (me, s) => me.host === "codex" || !!s?.inbox?.socket;
+// Sessions the daemon can wake (Claude Code with an inbox socket, Codex, an OpenClaw session set up with
+// `ccim openclaw`) get their messages through the mail folder. Anything else (an older Claude Code, a plain CLI)
+// runs `ccim listen` itself.
+const wakeable = (me, s) => me.host === "codex" || (s?.host === "openclaw" && !!s.openclaw) || !!s?.inbox?.socket;
 const listening = (me, s, state) =>
   state === "deferred" ? "[ccim] listening starts when this turn ends; messages then arrive in this session as new turns."
     : wakeable(me, s) ? "[ccim] listening: new messages wake this session and are attached to its turn. Nothing else to start."
@@ -122,6 +123,33 @@ async function readDirect(sid, b, messages) {
 }
 
 const commands = {
+  // This ccim session is an OpenClaw session: the daemon receives for it and wakes it with `openclaw agent`.
+  // Run once, with the session's key (`openclaw sessions --all-agents` lists them). --off makes it a plain CLI again.
+  async openclaw(args) {
+    const me = needSelf();
+    const s = loadSession(me.id) || newSession("plain");
+    if (args.includes("--off")) {
+      delete s.openclaw;
+      s.host = "plain";
+      saveSession(me.id, s);
+      return console.log("[ccim] this session is a plain CLI again: run `ccim listen` to receive.");
+    }
+    const key = args.find((a) => !a.startsWith("--") && !["--agent", "--bin", "--cli"].includes(args[args.indexOf(a) - 1]));
+    if (!key || !/^agent:[^:]+:/.test(key)) die("usage: ccim openclaw <session key, e.g. agent:main:feishu:group:oc_...> [--agent <id>] [--bin <path to openclaw>] [--cli <how the agent runs ccim>]   |   ccim openclaw --off");
+    const agent = flag(args, "--agent") || key.split(":")[1];
+    const bin = flag(args, "--bin") || process.env.CCIM_OPENCLAW || findOpenclaw();
+    if (!bin) die("cannot find the openclaw command on PATH; pass --bin <path>");
+    // How the OpenClaw agent runs ccim (its exec tool may not have ccim on PATH), for the wake note.
+    const cli = flag(args, "--cli") || "ccim";
+    const o = { bin: path.resolve(bin), agent, key, cli };
+    const id = await openclawSessionId(o);
+    if (!id) die(`OpenClaw lists no session "${key}" for agent "${agent}" (checked with ${o.bin} sessions --agent ${agent}).`);
+    Object.assign(s, { host: "openclaw", openclaw: o, seenAt: Date.now() });
+    saveSession(me.id, s);
+    const state = Object.keys(s.bindings).length ? ensureDaemon() : false;
+    console.log(`[ccim] this session is OpenClaw session "${key}" (agent "${agent}", now ${id}). New messages wake it with \`openclaw agent\`; the turn reads them with \`ccim inbox\`. No \`ccim listen\` needed.${state === false ? " Join a channel to start." : ""}`);
+  },
+
   async join(args) {
     const me = needSelf();
     if (args[0] && !args[0].includes("/") && args[0].length > 40) return joinByInvite(me, args);
@@ -527,7 +555,8 @@ const USAGE = [
   "  tidy [--dry-run] | remove <channel>/<name> | delete <channel> [--secret s]",
   '  spawn codex <name> --cwd <dir> "<task>"   start a Codex session with its own ccim name',
   "  room <command>    discussion rooms (ccim room for help); rooms [--json]",
-  "  listen            outside Claude Code and Codex: wait for messages, print, exit",
+  "  openclaw <session key> [--agent id] [--cli path] | openclaw --off   this session is an OpenClaw session the daemon wakes",
+  "  listen            a plain CLI: wait for messages, print, exit",
   "  update [--force]  install the newest ccim from the relay | doctor  check this machine's setup",
   "  daemon [start|stop|restart]   the process that receives messages for this machine's sessions",
 ].join("\n");

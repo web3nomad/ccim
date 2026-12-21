@@ -1,5 +1,6 @@
 "use strict";
-// What Claude Code and Codex themselves record about their sessions, and how a session is woken.
+// What Claude Code and Codex themselves record about their sessions, and how a session is woken (Claude Code, Codex,
+// OpenClaw).
 const { fs, os, path, HOME, NAME, readJson, slug, shortId, cleanEnv, credOf, loadConfig, relayOf, autoConfig } = require("./base");
 const { spawnSync } = require("child_process");
 const { allSessions, saveSession, newSession, sessionFile, bindingsOf, bindingApi, api } = require("./sessions");
@@ -162,13 +163,57 @@ function codexQueue(thread, text) {
   return { state: !ok ? "failed" : /resume|warn/i.test(err) ? "waiting" : "received", reason: err || undefined };
 }
 
+// ---- OpenClaw ----------------------------------------------------------------------------------------------------
+// An OpenClaw session (for example the agent behind a Feishu group) is named by its session key, which survives a
+// reset; the session id it maps to changes then, so it is looked up at every wake. `openclaw agent` runs one turn in
+// that session through the Gateway and blocks until the turn ends, so it runs detached: the wake counts as received
+// when the command has not failed within a few seconds. The reply is not delivered anywhere: the turn answers with
+// its own tools, as it does for any other event.
+const openclawEnv = (bin) => ({ ...cleanEnv(), PATH: `${path.dirname(bin)}:${process.env.PATH || "/usr/bin:/bin"}` });
+// Asynchronous: the daemon keeps serving its connections while OpenClaw answers.
+function openclawSessionId(o) {
+  return new Promise((resolve) => {
+    require("child_process").execFile(o.bin, ["sessions", "--agent", o.agent, "--json", "--limit", "all"], { encoding: "utf8", timeout: 30000, maxBuffer: 16 << 20, env: openclawEnv(o.bin) }, (e, stdout) => {
+      try {
+        const d = JSON.parse(stdout);
+        resolve((Array.isArray(d) ? d : d.sessions || []).find((x) => x.key === o.key)?.sessionId || null);
+      } catch {
+        resolve(null);
+      }
+    });
+  });
+}
+async function openclawWake(o, text) {
+  const id = await openclawSessionId(o);
+  if (!id) return { state: "failed", reason: `OpenClaw has no session "${o.key}" for agent "${o.agent}"` };
+  return new Promise((resolve) => {
+    const { spawn } = require("child_process");
+    let err = "";
+    const p = spawn(o.bin, ["agent", "--agent", o.agent, "--session-id", id, "--message", text, "--json"], { env: openclawEnv(o.bin), stdio: ["ignore", "ignore", "pipe"], detached: true });
+    p.stderr.on("data", (d) => (err = (err + d).slice(-2000)));
+    const done = (r) => { clearTimeout(t); p.stderr.removeAllListeners(); p.stderr.destroy(); p.unref(); resolve(r); };
+    const t = setTimeout(() => done({ state: "received" }), Number(process.env.CCIM_OPENCLAW_ACCEPT_MS || 8000));
+    p.on("error", (e) => done({ state: "failed", reason: e.message }));
+    p.on("exit", (code) => done(code === 0 ? { state: "received" } : { state: "failed", reason: err.trim().split("\n").slice(-3).join(" ") || `openclaw exited with ${code}` }));
+  });
+}
+// The openclaw command on PATH, as a full path the daemon (which runs with a service's PATH) can use.
+function findOpenclaw() {
+  for (const d of (process.env.PATH || "").split(":")) {
+    const f = path.join(d, "openclaw");
+    try { fs.accessSync(f, fs.constants.X_OK); return f; } catch {}
+  }
+  return null;
+}
+
 async function wake(s, sid, text) {
   if (s.host === "codex") return codexQueue(sid, text);
+  if (s.host === "openclaw" && s.openclaw) return openclawWake(s.openclaw, text);
   if (s.inbox?.socket && (await postToInbox(s.inbox.socket, s.inbox.token, text))) return { state: "received" };
   return { state: "failed", reason: "the session's inbox did not take the wake" };
 }
 
 module.exports = {
   claudeAgents, codexThreads, nativeName, isHelperSource, codexJoinsByItself, autoJoin, claimSpawn, adoptByName,
-  WAKE_PREFIX, WAKE_TEXT, postToInbox, socketAlive, codexQueue, wake, bindingsOf,
+  WAKE_PREFIX, WAKE_TEXT, postToInbox, socketAlive, codexQueue, wake, bindingsOf, openclawSessionId, findOpenclaw,
 };

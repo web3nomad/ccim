@@ -133,6 +133,7 @@ async function runDaemon(args = []) {
   const lastActive = (sid, s) => Math.max(s.seenAt || 0, s.host === "codex" ? (threads.get(sid)?.updated_at || 0) * 1000 : 0);
   const reachable = async (sid, s) => {
     if (s.host === "codex") return !threads.get(sid)?.archived && Date.now() - lastActive(sid, s) < T.CODEX_IDLE_MS;
+    if (s.host === "openclaw") return !!s.openclaw;
     const sock = s.inbox?.socket;
     if (!sock) return false;
     const c = sockets.get(sock);
@@ -166,7 +167,9 @@ async function runDaemon(args = []) {
       ...[...new Set(msgs.map((x) => x.channel))].map((c) => `new message(s) in channel "${c}" for "${msgs.find((x) => x.channel === c).handle}"`),
       ...fresh.filter((x) => x.kind === "room").map((x) => `you were called in room "${x.room}" (channel "${x.channel}")`),
     ].join("; ");
-    const r = await wake(s, sid, WAKE_TEXT(what));
+    // OpenClaw has no hook that attaches the messages: the note says how to read them.
+    const text = s.host === "openclaw" ? `[ccim] ${what}. Read them with: CCIM_SESSION=${sid} ${s.openclaw?.cli || "ccim"} inbox` : WAKE_TEXT(what);
+    const r = await wake(s, sid, text);
     if (r.state === "failed") daemonLog({ ev: "wake-failed", session: sid, try: tries + 1, reason: r.reason });
     if (r.state === "failed" && tries < T.RETRY_MS.length) {
       timers.set(sid, setTimeout(() => { timers.delete(sid); doWake(sid, tries + 1).catch(() => {}); }, T.RETRY_MS[tries]));
@@ -277,7 +280,7 @@ async function runDaemon(args = []) {
     threads = codexThreads(sessions.filter(([, s]) => s.host === "codex").map(([sid]) => sid));
     for (const [sid, s] of sessions) {
       await housekeeping(sid, s).catch(() => {});
-      if (s.host !== "codex" && !s.inbox?.socket) continue;
+      if (s.host !== "codex" && !(s.host === "openclaw" && s.openclaw) && !s.inbox?.socket) continue;
       hosts.set(sid, s);
       if (!(await reachable(sid, s))) continue;
       for (const [channel, b] of Object.entries(s.bindings)) {

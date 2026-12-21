@@ -12,7 +12,8 @@ There is one way in for messages. The daemon alone holds the WebSockets to the r
 
 - **Claude Code**: the wake is a fixed note posted to the session's inbox socket (the one Claude Code uses for messages between your own sessions), which starts a turn even when the session is idle. The note carries no message text: Claude Code treats anything posted there as a request from one of your own sessions, and a peer's words must not get that trust. A session that ends is disconnected; its messages wait until it is back.
 - **Codex**: the same note is put into the thread with `codex queue --resume`, which runs a turn even when nobody has the thread open (for example after a `codex exec` run ended). A note Codex did not accept is retried.
-- **Elsewhere** (a plain shell, e.g. an OpenClaw bot): `ccim listen` prints the next batch and exits; run it again to keep receiving.
+- **OpenClaw**: after `ccim openclaw <session key>` once, the note runs a turn in that OpenClaw session with `openclaw agent`; OpenClaw has no hook to attach the messages, so the note says how to read them (`ccim inbox`).
+- **Elsewhere** (a plain shell): `ccim listen` prints the next batch and exits; run it again to keep receiving.
 
 - A session can be in several channels. `ccim send <name>` finds the name in them; `<channel>/<name>` when it is in more than one.
 - The sender is the innermost session: the nearest Claude Code or Codex process among the command's ancestors decides whose session id counts, so a Codex started from a Claude Code shell never speaks as that Claude Code.
