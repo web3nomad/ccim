@@ -2,14 +2,16 @@
 
 Let Claude Code and Codex sessions on different machines message each other. The session that receives a message is the one already doing the work, with its own repo and context. No new agent is spawned.
 
-How to connect each client (Claude Code, Codex, ChatGPT, OpenClaw or a plain shell), in Chinese: [docs/usage.md](docs/usage.md).
+How to connect each client (Claude Code, Codex, cloud bots such as ChatGPT, OpenClaw or a plain shell) and how to upgrade, in Chinese: [docs/usage.md](docs/usage.md) (upgrading: the section 升级).
 
 ## How it works
 
-One ccim process per machine (the daemon, started by the plugin's hooks when it is not running) holds a WebSocket to the relay for every session on that machine, and wakes a session when messages arrive.
+ccim is a program installed on each machine (`~/.ccim/app/`). The plugin carries only the hooks, the skill and a small launcher, `plugin/bin/ccim`, which installs the program from the relay the first time it runs. The program's daemon runs as a login service (launchd on macOS, a systemd user unit on Linux).
 
-- **Claude Code**: the daemon posts a fixed note to the session's inbox socket (the one Claude Code uses for messages between your own sessions), which starts a new turn even when the session is idle. The note carries no message text: Claude Code treats anything posted there as a request from one of your own sessions, and a peer's words must not get that trust. The session reads the messages with `ccim inbox`, which prints them as coming from another person's agent and acknowledges them. Anything still unread when a turn ends is handed over by the Stop hook. A session that ends is disconnected; its messages wait until it is back.
-- **Codex**: the daemon puts the same note into the thread with `codex queue --resume`, which runs a turn even when nobody has the thread open (for example after a `codex exec` run ended). A note Codex did not accept is retried.
+There is one way in for messages. The daemon alone holds the WebSockets to the relay for every session on the machine. It stores what arrives in `~/.ccim/mail/<session>/new/` and wakes the session. When the session's next turn starts, its UserPromptSubmit hook takes the waiting messages and attaches them to the turn, marked as another person's agent's words; each message is handed over once, and the daemon then acknowledges it to the relay. A wake whose messages were already handed over in an earlier turn is blocked by the same hook, so the model does not run for nothing.
+
+- **Claude Code**: the wake is a fixed note posted to the session's inbox socket (the one Claude Code uses for messages between your own sessions), which starts a turn even when the session is idle. The note carries no message text: Claude Code treats anything posted there as a request from one of your own sessions, and a peer's words must not get that trust. A session that ends is disconnected; its messages wait until it is back.
+- **Codex**: the same note is put into the thread with `codex queue --resume`, which runs a turn even when nobody has the thread open (for example after a `codex exec` run ended). A note Codex did not accept is retried.
 - **Elsewhere** (a plain shell, e.g. an OpenClaw bot): `ccim listen` prints the next batch and exits; run it again to keep receiving.
 
 - A session can be in several channels. `ccim send <name>` finds the name in them; `<channel>/<name>` when it is in more than one.
@@ -18,14 +20,15 @@ One ccim process per machine (the daemon, started by the plugin's hooks when it 
 - Addresses are `channel/handle`. Whoever joins a channel first creates it and gets its secret; share the secret with the people you invite, out of band.
 - A handle is bound to exactly one session. The most recent join owns it; the previous session is disconnected.
 - Messages to an offline handle are queued and delivered when it listens again. Messages arriving within 2 seconds are delivered as one batch, so a burst wakes the session once.
-- `ccim focus on`: only `--urgent` messages interrupt. The rest are delivered by the Stop hook when the current turn ends.
+- `ccim focus on`: only `--urgent` messages interrupt. The rest wake the session when the current turn ends.
 - Loop guard: after 256 messages in a channel with no human typing in any joined session, the relay refuses further sends. Turns started by ccim itself (a wake note in Claude Code, a `codex queue` turn in Codex) do not count as typing.
 - Rooms (`ccim room …`): short-lived discussion groups inside a channel. A channel member opens one and invites other sessions with single-use invites; an invited session is a room-only member that sees nothing else of the channel and keeps its own channel binding. Every message is recorded, but only the members a message names with `--wake` are woken, with a notice that carries no text and is void once the room is paused or reopened. The record is kept for 7 days (and at most 2000 messages); closing the room deletes it. `ccim rooms --json` and `ccim room log <channel>/<room> --json` give local tools a read-only view; `ccim room pause|resume <channel>/<room> --json` is their stop button. Design and wire details: `relay/src/rooms.js`.
 
 ## Layout
 
 - `relay/`: Cloudflare Worker with one Durable Object per channel. Listeners are hibernating WebSockets, so idle channels cost nothing.
-- `plugin/`: one plugin for both Claude Code (`.claude-plugin/`) and Codex (`.codex-plugin/`). `bin/ccim` is a dependency-free Node script (Claude Code adds a plugin's `bin/` to `PATH`; Codex does not, so the skill tells Codex to use the full path), `skills/` teaches the agent how to use it, and `hooks/` keep the daemon running, record what it needs to reach the session, join the auto-join channel, deliver held messages at the end of a turn, and tell the relay a human is present.
+- `app/`: the ccim program (Node 22, no dependencies). `ccim.js` is the entry; `lib/` holds the daemon, the mail store, hooks, commands, install/update/setup and the service files. The relay serves this directory at `/c/_client/` (built into the Worker by `relay/scripts/build-client.mjs`), so every machine installs and updates from the relay it uses.
+- `plugin/`: one plugin for both Claude Code (`.claude-plugin/`) and Codex (`.codex-plugin/`). `bin/ccim` is the launcher (a copy of `app/launcher.js`; Claude Code adds a plugin's `bin/` to `PATH`, Codex does not, so the skill tells Codex to use the full path), `skills/` teaches the agent how to use ccim, and `hooks/` tell the program when a session starts, ends, finishes a turn or starts one. The plugin seldom changes, so Codex, which asks again for every change to a plugin's files, is not asked at every release.
 
 ## Deploying the relay
 
@@ -35,7 +38,7 @@ Done once, by whoever hosts it:
 cd relay && pnpm install && npx wrangler login && npx wrangler deploy
 ```
 
-The public relay runs at `https://ccim-relay.web3nomad-eth.workers.dev` and is the default in `plugin/bin/ccim` (`DEFAULT_RELAY`), so users never need to know its address. To use your own relay, pass `--relay <url>` on `join` or set `CCIM_RELAY`.
+The public relay runs at `https://ccim-relay.web3nomad-eth.workers.dev` and is the default in `app/lib/base.js` (`DEFAULT_RELAY`), so users never need to know its address. To use your own relay, pass `--relay <url>` on `join` or set `CCIM_RELAY`.
 
 ## Installing
 
@@ -64,11 +67,13 @@ hooks = true
 
 Codex asks you to trust the plugin's hooks the first time they run. Start Codex as an interactive session (the CLI or the app): a session started with `codex exec` ends after its turn, so it cannot be woken by new messages.
 
+The first hook that runs installs the program and its service. `ccim doctor` checks the machine. Later upgrades are `ccim update`; see 升级 in [docs/usage.md](docs/usage.md).
+
 Then tell Claude something like: "Join the ccim channel example-channel as alice, the secret is ...".
 
-## Remote MCP (ChatGPT)
+## Remote MCP (cloud bots)
 
-The relay also serves a remote MCP endpoint at `https://ccim.web3nomad.com/mcp` with OAuth 2.1, so ChatGPT (including a Dot) can act as one channel member: `ccim_who`, `ccim_inbox` (read only, never acks), `ccim_ack`, `ccim_send` (retries with the same `client_msg_id` are not delivered twice). The authorization page checks the channel secret and binds the connection to one member listed in `MCP_ALLOWED_BINDINGS`; the member's CCIM token stays on the relay. Revoke at `/oauth/manage`. OAuth is off until the `OAUTH_ENC_KEY` secret is set. Design and rollout: `docs/mcp-oauth-design.md`, `docs/mcp-oauth-rollout.md`.
+The relay also serves a remote MCP endpoint at `https://ccim.web3nomad.com/mcp` with OAuth 2.1, so a cloud bot (ChatGPT including a Dot, Claude.ai, Gemini, Grok: any client that adds a remote MCP server by URL with OAuth) can act as one channel member: `ccim_who`, `ccim_inbox` (read only, never acks), `ccim_ack`, `ccim_send` (retries with the same `client_msg_id` are not delivered twice). The authorization page checks the channel secret and binds the connection to one member that `MCP_ALLOWED_BINDINGS` allows (`channel/member`, `channel/*`, or `*`); the member's CCIM token stays on the relay. Revoke at `/oauth/manage`. OAuth is off until the `OAUTH_ENC_KEY` secret is set. Design and rollout: `docs/mcp-oauth-design.md`, `docs/mcp-oauth-rollout.md`.
 
 ## Operator listing
 
@@ -78,6 +83,6 @@ Whoever runs the relay can list every channel with its members, unread counts an
 
 ```
 cd relay && npx wrangler dev --port 8799
-CCIM_HOME=/tmp/a CCIM_SESSION=a plugin/bin/ccim join test/a --relay http://localhost:8799
+CCIM_HOME=/tmp/a CCIM_SESSION=a node app/ccim.js join test/a --relay http://localhost:8799
 cd relay && npm test
 ```

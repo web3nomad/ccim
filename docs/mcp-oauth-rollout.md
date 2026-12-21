@@ -59,8 +59,8 @@ Cloudflare 的表达式编辑器接受换行；不接受就去掉换行写成一
 | 名字 | 拟用值 | 作用 |
 |---|---|---|
 | `OAUTH_ISSUER` | `https://ccim.web3nomad.com` | issuer、资源标识（也接受 `…/mcp`）、元数据里所有地址的前缀。回跳里的 `iss` 必须与它逐字相等 |
-| `MCP_ALLOWED_BINDINGS` | `xd-bridge/xd-dot` | 唯一允许授权的频道/成员 |
-| `OAUTH_REDIRECT_HOSTS` | `chatgpt.com` | 允许的回跳主机。OpenAI 文档里的两种回跳地址（`https://chatgpt.com/connector/oauth/{callback_id}`、`https://chatgpt.com/connector_platform_oauth_redirect`）都在这个主机上 |
+| `MCP_ALLOWED_BINDINGS` | `*`（0.9 起；之前是 `xd-bridge/xd-dot`） | 允许授权的频道/成员，逗号分开：`频道/成员`、`频道/*`、`*`。每个绑定仍要在授权页填频道 secret，不会挤掉已占着名字的会话 |
+| `OAUTH_REDIRECT_HOSTS` | `chatgpt.com,claude.ai,claude.com,grok.com,gemini.google.com`（0.9 起；之前只有 `chatgpt.com`） | 允许的回跳主机。OpenAI 文档里的两种回跳地址（`https://chatgpt.com/connector/oauth/{callback_id}`、`https://chatgpt.com/connector_platform_oauth_redirect`）都在这个主机上 |
 
 出处：`wrangler deploy --dry-run` 输出里列出了这三个值和两个 Durable Object 绑定（见第 7 节）。
 
