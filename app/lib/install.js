@@ -82,7 +82,13 @@ async function update(args) {
   writeJson(LATEST, { version: manifest.version, checkedAt: Date.now() });
   const current = readJson(INSTALLED, null)?.version;
   if (!force && current && !newer(manifest.version, current)) return console.log(`[ccim] up to date: ${current}.`);
-  await install(relay, manifest).catch((e) => die(`update failed, nothing changed: ${e.message}`));
+  // Right after a relay deploy, Cloudflare can serve the new manifest and the old files for a short while.
+  for (let i = 0; ; i++) {
+    try { await install(relay, manifest); break; } catch (e) {
+      if (i >= 3) die(`update failed, nothing changed: ${e.message}`);
+      await new Promise((r) => setTimeout(r, 10000));
+    }
+  }
   console.log(`[ccim] installed ${manifest.version}${current ? ` (was ${current})` : ""} from ${relay}.`);
   const r = spawnSync(process.execPath, [ENTRY, "setup"], { stdio: "inherit" });
   if (r.status !== 0) process.exit(r.status || 1);
@@ -104,7 +110,9 @@ async function setup(args = []) {
   if (!svc) require("./daemon").ensureDaemon();
   else stopOtherDaemon();
   writeJson(INSTALLED, { version: VERSION, node: process.execPath, at: Date.now() });
-  say(`[ccim] ccim ${VERSION} is set up; the daemon ${svc ? `runs as a ${service.status().kind} service and starts with your login` : "is started by the hooks"}.`);
+  const kind = service.status().kind;
+  if (!svc && kind) console.error(`[ccim] the ${kind} service did not start; the daemon was started directly for now. Run \`ccim doctor\`.`);
+  say(`[ccim] ccim ${VERSION} is set up; the daemon ${svc ? `runs as a ${kind} service and starts with your login` : kind ? "runs without its service" : "is started by the hooks"}.`);
 }
 
 // A daemon that is not the service's (started by a hook of an older ccim) stops; the service's daemon takes over.
