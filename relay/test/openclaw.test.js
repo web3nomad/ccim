@@ -36,6 +36,7 @@ before(async () => {
 if [ "$1" = sessions ]; then echo '{"sessions":[{"key":"${KEY}","sessionId":"sess-1"},{"key":"agent:feishu:other","sessionId":"sess-2"}]}'; exit 0; fi
 printf '%s\\n' "$*" >> "${CALLS}"
 if [ -f "${FAILS}" ]; then n=$(cat "${FAILS}"); if [ "$n" -gt 0 ]; then echo $((n-1)) > "${FAILS}"; echo "gateway closed" >&2; exit 1; fi; fi
+sleep 6
 exit 0
 `);
   chmodSync(FAKE, 0o755);
@@ -54,7 +55,8 @@ after(() => {
 
 const env = (session, extra = {}) => ({
   ...process.env,
-  CCIM_HOME: HOME, CCIM_SERVICE: "none", CCIM_RELAY: BASE, CCIM_SCAN_MS: "300", CCIM_SESSION: session,
+  // OpenClaw's turn takes longer than the wake is given to be accepted, and the scan runs many times meanwhile.
+  CCIM_HOME: HOME, CCIM_SERVICE: "none", CCIM_RELAY: BASE, CCIM_SCAN_MS: "300", CCIM_OPENCLAW_ACCEPT_MS: "5000", CCIM_SESSION: session,
   CCIM_CLAUDE: "/usr/bin/false", CLAUDE_CODE_MESSAGING_SOCKET: "", CLAUDE_CODE_SESSION_ID: "", CLAUDECODE: "", CODEX_THREAD_ID: "", CODEX_SANDBOX: "", CCIM_SPAWN: "", CCIM_HOST: "",
   ...extra,
 });
@@ -80,6 +82,8 @@ test("a message wakes the OpenClaw session with a note that says how to read it,
   const c = calls().at(-1);
   assert.equal(c, `agent --agent feishu --session-id sess-1 --message [ccim] new message(s) in channel "team" for "gea". Read them with: CCIM_SESSION=xd-gea-openclaw ~/.ccim-bin/ccim inbox --json`);
   assert.ok(!c.includes("SECRET PLAN"), "the text never goes through the wake");
+  await sleep(9000);
+  assert.equal(calls().length, 1, "one message, one wake, though the wake took seconds");
   const read = run("xd-gea-openclaw", ["inbox"]);
   assert.match(read.stdout, /SECRET PLAN: ship it/);
   assert.match(read.stdout, /Nothing to restart/);

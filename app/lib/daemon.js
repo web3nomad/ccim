@@ -125,6 +125,7 @@ async function runDaemon(args = []) {
   const sockets = new Map(); // socket path -> { ok, at }
   const woken = new Map(); // session -> Set of mail item names it was woken for
   const timers = new Map(); // session -> pending wake timer
+  const waking = new Set(); // sessions a wake is being handed to right now (an OpenClaw wake takes seconds)
   const seen = new Map(); // `${session}:turn|human` -> marker time handled
 
   // When a session was last active. For a Codex thread, Codex's own record counts too: it is kept whether or not
@@ -146,10 +147,16 @@ async function runDaemon(args = []) {
   // Wakes a session for the items in its mail folder it was not woken for yet: once per burst, retried with
   // backoff when the session does not take the notice. The sender's side hears how it went (receipts).
   const scheduleWake = (sid, delay = T.BATCH_MS) => {
-    if (timers.has(sid)) return;
+    if (timers.has(sid) || waking.has(sid)) return;
     timers.set(sid, setTimeout(() => { timers.delete(sid); doWake(sid, 0).catch(() => {}); }, delay));
   };
+  // One wake per session at a time: while one is being handed over, the scan must not start another.
   const doWake = async (sid, tries) => {
+    if (waking.has(sid)) return;
+    waking.add(sid);
+    try { await wakeOnce(sid, tries); } finally { waking.delete(sid); }
+  };
+  const wakeOnce = async (sid, tries) => {
     const s = loadSession(sid);
     if (!s) return;
     const done = woken.get(sid) || new Set();
