@@ -2,6 +2,7 @@ import { DurableObject } from "cloudflare:workers";
 import { handleMcp } from "./mcp.js";
 import { handleOAuth } from "./oauth.js";
 import { isRoomOp, handleRoom, trimAllRooms } from "./rooms.js";
+import client from "./client.gen.js";
 export { Auth } from "./oauth.js";
 
 const NAME = /^[a-z0-9][a-z0-9_-]{0,31}$/;
@@ -23,6 +24,18 @@ const INVITE_MS = 60 * 60 * 1000;
 const TAKEN_OVER = 4001; // another session joined with this handle
 const REPLACED = 4002; // same session opened a newer listener
 const DELETED = 4003; // someone holding the channel secret deleted the channel
+const VERSION = /^\d{1,4}\.\d{1,4}\.\d{1,6}$/;
+
+// The ccim program this relay hands out (built from app/ by scripts/build-client.js): its manifest, and each file of
+// the current version by path. Under /c/ so the paths the Cloudflare rules already let through cover it.
+function serveClient(rest) {
+  const headers = { "cache-control": "no-store" };
+  if (rest === "manifest.json") return json(200, client.manifest, headers);
+  const [version, ...parts] = rest.split("/");
+  const file = version === client.manifest.version && client.files[parts.join("/")];
+  if (file === undefined || file === false) return json(404, { error: "not_found" });
+  return new Response(file, { headers: { ...headers, "content-type": "text/plain; charset=utf-8" } });
+}
 
 export default {
   async fetch(req, env) {
@@ -30,6 +43,7 @@ export default {
     if (path === "/mcp") return handleMcp(req, env);
     if (path.startsWith("/.well-known/oauth-") || path.startsWith("/oauth/")) return handleOAuth(req, env);
     if (path === "/admin/channels") return adminChannels(req, env);
+    if (path.startsWith("/c/_client/")) return serveClient(path.slice("/c/_client/".length));
     const m = new URL(req.url).pathname.match(/^\/c\/([^/]+)\/([a-z-]+)$/);
     if (!m) return json(404, { error: "not_found" });
     if (!NAME.test(m[1])) return json(400, { error: "bad_channel_name" });
@@ -216,6 +230,12 @@ export class Channel extends DurableObject {
   async listen(req, handle) {
     if (req.headers.get("upgrade") !== "websocket") return json(426, { error: "websocket_required" });
     this.closeSockets(handle, REPLACED, "replaced");
+    // The listener says which ccim it runs, so the member list can show who has not updated.
+    const version = new URL(req.url).searchParams.get("v");
+    if (version && VERSION.test(version)) {
+      const m = await this.ctx.storage.get(`m:${handle}`);
+      if (m && m.version !== version) await this.ctx.storage.put(`m:${handle}`, { ...m, version });
+    }
     const pair = new WebSocketPair();
     this.ctx.acceptWebSocket(pair[1], [handle]);
     for (const msg of await this.pending(handle, false)) pair[1].send(JSON.stringify(msg));
@@ -402,7 +422,7 @@ export class Channel extends DurableObject {
     const out = [];
     for (const [key, m] of await this.ctx.storage.list({ prefix: "m:" })) {
       const handle = key.slice(2);
-      out.push({ handle, online: this.ctx.getWebSockets(handle).length > 0, focus: m.focus });
+      out.push({ handle, online: this.ctx.getWebSockets(handle).length > 0, focus: m.focus, ...(m.version && { version: m.version }) });
     }
     return out;
   }
@@ -467,4 +487,4 @@ const tsKey = (ts) => String(ts).padStart(15, "0");
 const hex = (bytes) => [...bytes].map((b) => b.toString(16).padStart(2, "0")).join("");
 const digest = async (s) => new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(s)));
 const sha256 = async (s) => hex(new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(s))));
-const json = (status, body) => new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
+const json = (status, body, headers = {}) => new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json", ...headers } });

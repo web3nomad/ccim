@@ -4,6 +4,10 @@ compatibility_date = "2026-01-01"
 workers_dev = true
 routes = [{ pattern = "ccim.web3nomad.com", custom_domain = true }]
 
+# Bundles the ccim program (../app) into src/client.gen.js, which the relay hands out under /c/_client/.
+[build]
+command = "node scripts/build-client.mjs"
+
 # Keeps the relay's own log lines, errors and uncaught exceptions, so a 500 can be looked up afterwards.
 # Per-request invocation logs stay off: requests carry the channel secret and member tokens in headers
 # (x-ccim-secret, authorization, sec-websocket-protocol), and Cloudflare does not document redacting them.
@@ -38,5 +42,6 @@ new_sqlite_classes = ["Auth"]
 # (32 random bytes, base64): `wrangler secret put OAUTH_ENC_KEY`.
 [vars]
 OAUTH_ISSUER = "https://ccim.web3nomad.com"
-MCP_ALLOWED_BINDINGS = "xd-bridge/xd-dot"
-OAUTH_REDIRECT_HOSTS = "chatgpt.com"
+# Any channel and free member name; the authorization page still asks for that channel's secret.
+MCP_ALLOWED_BINDINGS = "*"
+OAUTH_REDIRECT_HOSTS = "chatgpt.com,claude.ai,claude.com,grok.com,gemini.google.com"

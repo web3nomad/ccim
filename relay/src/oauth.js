@@ -20,7 +20,7 @@
 //   x:<ts>:<key>                -> expiry index, swept by the alarm
 
 import { DurableObject } from "cloudflare:workers";
-import { NAME, settings, sha256, pkceChallenge, randomId, randomToken, json, channelApi, seal, unseal, log } from "./util.js";
+import { NAME, settings, bindingAllowed, sha256, pkceChallenge, randomId, randomToken, json, channelApi, seal, unseal, log } from "./util.js";
 import { resourceMetadata, serverMetadata, validateCimd, redirectAllowed, grantedScope, isLocal, isIpLiteral } from "./policy.js";
 
 const CODE_TTL = 60 * 1000;
@@ -217,7 +217,7 @@ export class Auth extends DurableObject {
 
   // Checks the secret and gets this layer a CCIM member token without ever taking over someone else's handle.
   async bindMember(channel, member, secret) {
-    if (!this.cfg.bindings.some((b) => b.channel === channel && b.member === member)) {
+    if (!bindingAllowed(this.cfg, channel, member)) {
       return { error: "This channel and member are not enabled for this connection.", reason: "binding_not_allowed" };
     }
     const verified = await channelApi(this.env, channel, "POST", "verify", null, { secret });
@@ -241,7 +241,8 @@ export class Auth extends DurableObject {
   }
 
   consentPage(id, request, { channel, member, error } = {}) {
-    const only = this.cfg.bindings.length === 1 ? this.cfg.bindings[0] : null;
+    const one = this.cfg.bindings.length === 1 ? this.cfg.bindings[0] : null;
+    const only = { channel: one && one.channel !== "*" ? one.channel : "", member: one && one.member !== "*" ? one.member : "" };
     const host = new URL(request.redirectUri).host;
     const scopes = request.scope.split(" ").map((s) => `<li>${s === "ccim:read" ? "Read your inbox and the member list" : "Send messages and mark messages as handled"}</li>`).join("");
     const body = `
@@ -354,7 +355,7 @@ ${error ? `<p class="err">${esc(error)}</p>` : ""}
     if (!cfg.resources.includes(at.resource)) return { error: "invalid_token", description: "the access token was issued for another resource" };
     const grant = await this.ctx.storage.get(`grant:${at.grantId}`);
     if (!grant || grant.revoked) return { error: "invalid_token", description: "the authorization was revoked" };
-    if (!cfg.bindings.some((b) => b.channel === grant.channel && b.member === grant.member)) return { error: "invalid_token", description: "this member is no longer enabled" };
+    if (!bindingAllowed(cfg, grant.channel, grant.member)) return { error: "invalid_token", description: "this member is no longer enabled" };
     const key = `member:${grant.channel}/${grant.member}`;
     const stored = await this.ctx.storage.get(key);
     const memberToken = stored && (await this.memberToken(key, stored));

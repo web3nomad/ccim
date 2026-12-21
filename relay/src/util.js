@@ -19,10 +19,13 @@ export const json = (status, body, headers = {}) =>
 // Deployment settings. OAuth stays off (and the MCP tools other than the probe refuse) until all of them are present.
 export function settings(env) {
   const issuer = (env.OAUTH_ISSUER || "").replace(/\/$/, "");
+  // "<channel>/<member>" allows that one member, "<channel>/*" any free name in that channel, "*" any channel. The
+  // person authorizing must still give the channel's secret, so whoever holds it decides which bots get in.
   const bindings = (env.MCP_ALLOWED_BINDINGS || "")
     .split(",")
-    .map((s) => s.trim().split("/"))
-    .filter(([channel, member, extra]) => NAME.test(channel || "") && NAME.test(member || "") && extra === undefined)
+    .map((s) => s.trim())
+    .map((s) => (s === "*" ? ["*", "*"] : s.split("/")))
+    .filter(([channel, member, extra]) => (channel === "*" ? member === "*" : NAME.test(channel || "")) && (member === "*" || NAME.test(member || "")) && extra === undefined)
     .map(([channel, member]) => ({ channel, member }));
   const redirectHosts = (env.OAUTH_REDIRECT_HOSTS || "").split(",").map((s) => s.trim().toLowerCase()).filter(Boolean);
   let keyOk = false;
@@ -40,6 +43,9 @@ export function settings(env) {
     ready: !!issuer && keyOk && !!env.AUTH && bindings.length > 0,
   };
 }
+
+export const bindingAllowed = (cfg, channel, member) =>
+  cfg.bindings.some((b) => (b.channel === "*" || b.channel === channel) && (b.member === "*" || b.member === member));
 
 export const authStore = (env) => env.AUTH.get(env.AUTH.idFromName("auth"));
 
