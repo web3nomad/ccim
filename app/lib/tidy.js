@@ -5,6 +5,7 @@ const { allSessions, loadSession, saveSession, sessionFile, bindingApi, bindings
 const { claudeAgents, codexThreads, isHelperSource, socketAlive } = require("./clients");
 const { loadRooms } = require("./rooms");
 const mail = require("./mail");
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 // Names held by sessions that can no longer get messages. Each entry: { sid, s, channels, reason }.
 //   - A Codex thread that was archived: all its names.
@@ -24,6 +25,9 @@ async function goneSessions() {
   for (const [sid, s] of sessions) {
     const all = Object.keys(s.bindings);
     if (!all.length) continue;
+    // Only Claude Code and Codex sessions (UUID ids) are judged from their client's records; an id a person picked
+    // for a plain CLI (an OpenClaw agent) keeps its names until it leaves.
+    if (!UUID.test(sid)) continue;
     const auto = all.filter((c) => s.bindings[c].auto);
     const unseen = now - (s.seenAt || 0);
     const hit = (channels, reason) => channels.length && out.push({ sid, s, channels, reason });

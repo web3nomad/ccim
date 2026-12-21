@@ -17,6 +17,7 @@ const INSTALLED = path.join(HOME, "installed.json");
 const LATEST = path.join(HOME, "latest.json");
 const STATE = path.join(HOME, "state.json");
 const LAYOUT = 3;
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const HERE = path.join(__dirname, "..");
 const sha256 = (s) => crypto.createHash("sha256").update(s).digest("hex");
 const relays = () => [...new Set([process.env.CCIM_RELAY, loadConfig().relay, DEFAULT_RELAY, "https://ccim.web3nomad.com"].filter(Boolean).map((r) => r.replace(/\/$/, "")))];
@@ -158,11 +159,14 @@ async function migrate() {
     if (!raw || raw.v === 3) continue;
     const bindings = { ...readJson(path.join(HOME, "bindings", f), {}), ...(raw.bindings || {}) };
     if (raw.channel && raw.token && !bindings[raw.channel]) bindings[raw.channel] = { relay: raw.relay, handle: raw.handle, token: raw.token };
-    const host = raw.host || "claude";
+    // Files of old versions do not always record the client. Claude Code and Codex sessions have UUID ids; any
+    // other id is one a person picked for a plain CLI (an OpenClaw agent, a script), which ccim never retires.
+    const host = raw.host || (UUID.test(sid) ? "claude" : "plain");
     // A Claude Code session's name: recorded, else as `claude agents` lists it, else (files from before names were
-    // recorded) the name it joined a channel under by hand, so the session can take it back after a restart.
+    // recorded) the name it joined a channel under by hand, so the session can take it back after a restart. A file
+    // whose client was only guessed gets no guessed name: a named session that is gone gives up all its names.
     const byHand = Object.values(bindings).find((b) => !b.auto)?.handle;
-    const name = raw.name || (host === "claude" ? agents.get(sid)?.name || byHand : undefined);
+    const name = raw.name || (host !== "claude" ? undefined : agents.get(sid)?.name || (raw.host ? byHand : undefined));
     saveSession(sid, { host, name, cwd: raw.cwd, inbox: raw.inbox || null, seenAt: raw.seenAt || 0, autoOff: !!raw.autoOff, bindings });
     n++;
   }

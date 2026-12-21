@@ -221,11 +221,21 @@ test("a session resumed under a new id takes back a name an older ccim joined it
   assert.equal(dana.status, 0, dana.stderr);
   const st = state("dana-old");
   const b = st.bindings["team-a"];
+  const gea = run("gea-openclaw", ["join", "team-a/gea", "--secret", SECRET_A], { CCIM_HOST: "plain" });
+  assert.equal(gea.status, 0, gea.stderr);
+  const g = Object.values(state("gea-openclaw").bindings)[0];
+  writeFileSync(join(HOME, "sessions", "gea-openclaw.json"), JSON.stringify({ relay: g.relay, channel: "team-a", handle: g.handle, token: g.token, seenAt: 0 }));
   writeFileSync(join(HOME, "sessions", "dana-old.json"), JSON.stringify({ relay: b.relay, channel: "team-a", handle: b.handle, token: b.token, host: "claude", seenAt: Date.now(), wake: { socket: join(work, "gone.sock"), pid: 1 } }));
   // Installing ccim 0.9 moves the old file to the new layout once.
   const setup = run("x", ["setup", "--here"], { CCIM_CLAUDE_DIR: join(work, "claude-home") });
   assert.equal(setup.status, 0, setup.stderr);
   assert.equal(state("dana-old").v, 3);
+  // An OpenClaw agent's file from an old ccim: an id picked by hand, no client recorded. It stays a plain CLI member.
+  assert.equal(state("gea-openclaw").host, "plain");
+  assert.equal(state("gea-openclaw").name, undefined);
+  run("x", ["tidy"]);
+  assert.ok(existsSync(join(HOME, "sessions", "gea-openclaw.json")), "tidy never retires a plain CLI member");
+  assert.match(run("bob", ["who"]).stdout, /\bgea\b/);
   assert.equal(state("dana-old").name, "dana");
   const sent = run("bob", ["send", "team-a/dana", "while dana was away"]);
   assert.match(sent.stdout, /queued/, sent.stdout + sent.stderr);
@@ -375,26 +385,27 @@ test("sessions that are gone give up their names; ones joined by hand stay unles
   writeFileSync(AGENTS, JSON.stringify(JSON.parse(readFileSync(AGENTS, "utf8")).filter((a) => a.sessionId !== ERIN9)));
   const erinName = state(ERIN9).bindings["team-a"].handle;
   age(ERIN9, 2 * day);
+  const GINA = "9a9a9a9a-0000-4000-8000-00000000a1a1";
   // A Claude Code session that is gone but was seen 10 minutes ago: kept for now (it may be coming back).
   const g = await fetch(`${BASE}/c/team-a/join`, { method: "POST", headers: { "content-type": "application/json", "x-ccim-secret": SECRET_A }, body: JSON.stringify({ handle: "gina", ifAbsent: true }) }).then((r) => r.json());
-  writeFileSync(join(HOME, "sessions", "gina.json"), JSON.stringify({ v: 2, host: "claude", name: "Gina", seenAt: Date.now() - 600000, inbox: null, bindings: { "team-a": { relay: BASE, handle: "gina", token: g.token } } }));
+  writeFileSync(join(HOME, "sessions", `${GINA}.json`), JSON.stringify({ v: 2, host: "claude", name: "Gina", seenAt: Date.now() - 600000, inbox: null, bindings: { "team-a": { relay: BASE, handle: "gina", token: g.token } } }));
   // carol joined by hand, has no name, not listed: kept.
   age("carol", 30 * day);
 
   assert.ok(await until(() => gone(V7B) && gone(EPH) && gone(ERIN9), 10000), "archived, never saved, removed: gone");
   assert.match(run("bob", ["send", `team-a/${codexName(V7B)}`, "x"]).stderr, /no "codex-/);
   assert.match(run("bob", ["send", `team-a/${erinName}`, "x"]).stderr, new RegExp(`no "${erinName}"`), "the name is free again");
-  assert.ok(!gone("gina"), "seen recently: kept");
+  assert.ok(!gone(GINA), "seen recently: kept");
   assert.ok(!gone("carol"), "joined by hand: kept");
   assert.ok(!gone(V7A), "a live Codex thread: kept");
 
   // If Claude Code's list cannot be read, nothing is decided from it.
   writeFileSync(FAKE_CLAUDE, "#!/bin/sh\nexit 1\n");
-  age("gina", 2 * day);
+  age(GINA, 2 * day);
   await sleep(2000);
-  assert.ok(!gone("gina"), "list unreadable: kept");
+  assert.ok(!gone(GINA), "list unreadable: kept");
   writeFileSync(FAKE_CLAUDE, `#!/bin/sh\ncat "${AGENTS}"\n`);
-  assert.ok(await until(() => gone("gina"), 10000), "list readable again: gone");
+  assert.ok(await until(() => gone(GINA), 10000), "list readable again: gone");
 });
 
 test("whoever holds the secret can remove a member nobody holds any more", async () => {
