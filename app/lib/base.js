@@ -22,8 +22,13 @@ const T = {
   SCAN_MS: env("CCIM_SCAN_MS", 2000),
   PING_MS: env("CCIM_PING_MS", 30000),
   CONNECT_MS: env("CCIM_CONNECT_MS", 20000),
-  // A Codex thread that ran nothing for this long is not kept connected (it stays a member; messages wait for it).
-  CODEX_IDLE_MS: env("CCIM_CODEX_IDLE_MS", 7 * 86400000),
+  // A Codex thread, or a stopped Claude Code background session, that ran nothing for this long is not woken
+  // (it stays a member; messages wait for it until it is opened again).
+  IDLE_MS: env("CCIM_IDLE_MS", 7 * 86400000),
+  // How often the daemon reads Claude Code's list of background sessions, and how long a respawned session gets to
+  // come up before the wake counts as failed.
+  AGENTS_MS: env("CCIM_AGENTS_MS", 30000),
+  RESPAWN_MS: env("CCIM_RESPAWN_MS", 60000),
   // A session that joined only by itself and has no name of its own leaves after this long without activity.
   PRUNE_MS: env("CCIM_PRUNE_MS", 14 * 86400000),
   // A session that is gone (removed, ended, never saved) gives up its names once it was not seen this long.

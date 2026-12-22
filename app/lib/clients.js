@@ -19,6 +19,20 @@ function claudeAgents() {
   }
 }
 
+// The same list without blocking: the daemon reads it on its loop.
+function claudeAgentsAsync() {
+  return new Promise((resolve) => {
+    require("child_process").execFile(process.env.CCIM_CLAUDE || "claude", ["agents", "--json", "--all"], { encoding: "utf8", timeout: 10000, maxBuffer: 16 << 20, env: cleanEnv() }, (e, stdout) => {
+      try {
+        const list = JSON.parse(stdout);
+        resolve(!e && Array.isArray(list) ? list : null);
+      } catch {
+        resolve(null);
+      }
+    });
+  });
+}
+
 // Codex keeps its threads in a SQLite file. Read only. `.ok`: the records were read, so a thread missing from them
 // was never saved by Codex.
 function codexThreads(ids) {
@@ -206,6 +220,16 @@ function findOpenclaw() {
   return null;
 }
 
+// Restarts a stopped Claude Code background session in place: the same session id and transcript, a new process.
+// Never `claude --bg --resume`: that starts a copy when the session is still running.
+function claudeRespawn(id) {
+  return new Promise((resolve) => {
+    require("child_process").execFile(process.env.CCIM_CLAUDE || "claude", ["respawn", id], { encoding: "utf8", timeout: 30000, env: cleanEnv() }, (e, stdout, stderr) => {
+      resolve(e ? { ok: false, reason: `claude respawn failed: ${String(stderr || e.message).trim().split("\n").pop().slice(0, 200)}` } : { ok: true });
+    });
+  });
+}
+
 async function wake(s, sid, text) {
   if (s.host === "codex") return codexQueue(sid, text);
   if (s.host === "openclaw" && s.openclaw) return openclawWake(s.openclaw, text);
@@ -214,6 +238,6 @@ async function wake(s, sid, text) {
 }
 
 module.exports = {
-  claudeAgents, codexThreads, nativeName, isHelperSource, codexJoinsByItself, autoJoin, claimSpawn, adoptByName,
+  claudeAgents, claudeAgentsAsync, claudeRespawn, codexThreads, nativeName, isHelperSource, codexJoinsByItself, autoJoin, claimSpawn, adoptByName,
   WAKE_PREFIX, WAKE_TEXT, postToInbox, socketAlive, codexQueue, wake, bindingsOf, openclawSessionId, findOpenclaw,
 };

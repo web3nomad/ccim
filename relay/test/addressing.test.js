@@ -96,7 +96,7 @@ const base = {
   CODEX_THREAD_ID: "",
   CODEX_SANDBOX: "",
   CCIM_SPAWN: "",
-  CCIM_CODEX_IDLE_MS: String(20 * 86400000),
+  CCIM_IDLE_MS: String(20 * 86400000),
 };
 const env = (session, extra = {}) => ({ ...base, CCIM_SESSION: session, CCIM_HOST: "claude", ...extra });
 const run = (session, args, extra, input) => spawnSync(process.execPath, [CLI, ...args], { env: env(session, extra), encoding: "utf8", input });
