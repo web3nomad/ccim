@@ -34,7 +34,7 @@ let relay, relayLog = "";
 async function start(dir, vars = {}) {
   if (relay) await stop();
   relayLog = "";
-  relay = spawn(WRANGLER, ["dev", "--local", "--port", String(PORT), "--persist-to", persist, "--show-interactive-dev-session=false", ...Object.entries(vars).flatMap(([k, v]) => ["--var", `${k}:${v}`])], { cwd: dir, stdio: ["ignore", "pipe", "pipe"] });
+  relay = spawn(WRANGLER, ["dev", "--local", "--port", String(PORT), "--inspector-port", String(PORT + 10000), "--persist-to", persist, "--show-interactive-dev-session=false", ...Object.entries(vars).flatMap(([k, v]) => ["--var", `${k}:${v}`])], { cwd: dir, stdio: ["ignore", "pipe", "pipe"] });
   relay.stdout.on("data", (d) => (relayLog += d));
   relay.stderr.on("data", (d) => (relayLog += d));
   for (let i = 0; i < 120 && !/Ready on/.test(relayLog); i++) await new Promise((r) => setTimeout(r, 500));
