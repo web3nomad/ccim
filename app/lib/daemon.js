@@ -126,6 +126,11 @@ async function runDaemon(args = []) {
   // session -> Map of mail item name -> { at, writer, told }: the wakes sent for an item that no turn took yet.
   // `writer`: another process writes the (Codex) thread; `told`: the sender heard it waits.
   const woken = new Map();
+  // mail item name -> how often the session was woken again for it after a turn that had it did not end. At most
+  // HAND_TRIES: a session whose stop hook never runs is not woken forever.
+  const rehanded = new Map();
+  const HAND_TRIES = 3;
+  const staleHand = (sid) => mail.handing(sid).filter((it) => Date.now() - it.handedAt > T.HAND_MS && (rehanded.get(`${sid}/${it.name}`) || 0) < HAND_TRIES);
   const timers = new Map(); // session -> pending wake timer
   const waking = new Set(); // sessions a wake is being handed to right now (an OpenClaw wake takes seconds)
   const seen = new Map(); // `${session}:turn|human` -> marker time handled
@@ -196,7 +201,7 @@ async function runDaemon(args = []) {
     if (!s) return;
     const done = woken.get(sid) || new Map();
     // What waits, and what an interrupted turn had (in hand/ for longer than HAND_MS: no turn ended since).
-    const stale = mail.handing(sid).filter((it) => Date.now() - it.handedAt > T.HAND_MS).map((it) => ({ ...it, name: `hand:${it.name}`, item: it.name }));
+    const stale = staleHand(sid).map((it) => ({ ...it, name: `hand:${it.name}`, item: it.name }));
     let fresh = [...mail.pending(sid).filter((it) => it.kind !== "notice"), ...stale].filter((it) => !done.has(it.name));
     // A room call is void once the room was paused, resumed or reopened.
     for (const it of fresh.filter((x) => x.kind === "room")) {
@@ -222,6 +227,7 @@ async function runDaemon(args = []) {
     // The wake went out (or was given up). It counts only once a turn takes the items (see follow()); until then the
     // sender's side hears "waiting" or "failed".
     for (const it of fresh) done.set(it.name, { at: Date.now(), writer: r.writer || null, told: r.state !== "queued" });
+    for (const it of fresh.filter((x) => x.item)) rehanded.set(`${sid}/${it.item}`, (rehanded.get(`${sid}/${it.item}`) || 0) + 1);
     woken.set(sid, done);
     daemonLog({ ev: "wake", session: sid, state: r.state, items: fresh.length, ...(r.writer && { writer: r.writer.pid }) });
     if (r.state !== "queued") report(sid, s, msgs, r.state, r.reason);
@@ -410,7 +416,7 @@ async function runDaemon(args = []) {
       follow(sid, s);
       // Items that arrived while the session could not be woken, and items an interrupted turn had.
       const done = woken.get(sid);
-      if (mail.pending(sid).some((it) => it.kind !== "notice" && !done?.has(it.name)) || mail.handing(sid).some((it) => Date.now() - it.handedAt > T.HAND_MS && !done?.has(`hand:${it.name}`))) scheduleWake(sid);
+      if (mail.pending(sid).some((it) => it.kind !== "notice" && !done?.has(it.name)) || staleHand(sid).some((it) => !done?.has(`hand:${it.name}`))) scheduleWake(sid);
     }
     for (const m of allMemberships()) {
       const s = hosts.get(m.session);
