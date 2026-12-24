@@ -11,6 +11,7 @@ import { tmpdir } from "node:os";
 import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 import { randomBytes } from "node:crypto";
+import { writeFakeCodex } from "./fake-codex.mjs";
 
 const RELAY_DIR = join(dirname(fileURLToPath(import.meta.url)), "..");
 const CLI = join(RELAY_DIR, "..", "app", "ccim.js");
@@ -24,15 +25,18 @@ const HOME = join(work, "home");
 const HOME2 = join(work, "home2");
 const FAKE_CODEX = join(work, "codex");
 const CODEX_MODE = join(work, "codex-mode");
+const CODEX_LOG = join(work, "codex.log");
+const WRITER = join(work, "codex-writer");
+const codexCalls = () => (existsSync(CODEX_LOG) ? readFileSync(CODEX_LOG, "utf8").trim().split("\n").filter(Boolean) : []);
 const LOG = join(HOME, "log", "messages.jsonl");
 
 let relay, relayLog = "";
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 before(async () => {
-  // The stand-in codex: "ok" queues quietly, "warn" queues but cannot start the thread, "fail" does not queue.
-  writeFileSync(FAKE_CODEX, `#!/bin/sh\nmode=$(cat "${CODEX_MODE}" 2>/dev/null)\nif [ "$mode" = warn ]; then echo "warning: could not resume thread" >&2; fi\nif [ "$mode" = fail ]; then echo "Error: no such thread" >&2; exit 1; fi\nexit 0\n`);
-  chmodSync(FAKE_CODEX, 0o755);
+  // The stand-in codex: "fail" in CODEX_MODE makes the daemon's calls fail; a live pid in WRITER is another
+  // process that writes the thread.
+  writeFakeCodex(FAKE_CODEX, { log: CODEX_LOG, mode: CODEX_MODE });
   relay = spawn(join(RELAY_DIR, "node_modules", ".bin", "wrangler"), ["dev", "--local", "--port", String(PORT), "--inspector-port", String(INSPECTOR), "--persist-to", join(work, "state"), "--show-interactive-dev-session=false"], { cwd: RELAY_DIR, stdio: ["ignore", "pipe", "pipe"] });
   relay.stdout.on("data", (d) => (relayLog += d));
   relay.stderr.on("data", (d) => (relayLog += d));
@@ -68,6 +72,11 @@ const base = {
   CCIM_SCAN_MS: "300",
   CCIM_RETRY_MS: "300,300",
   CCIM_CODEX: FAKE_CODEX,
+  CCIM_CODEX_WRITER: WRITER,
+  CCIM_CONFIRM_MS: "1500",
+  CCIM_HAND_MS: "3000",
+  CCIM_NOTICE_MS: "4000",
+  CCIM_SENT_POLL_MS: "500",
   CCIM_CLAUDE: "/nonexistent",
   CCIM_CODEX_STATE: join(work, "no-codex-state.sqlite"),
   CLAUDE_CODE_MESSAGING_SOCKET: "",
@@ -99,34 +108,99 @@ test("setup: bob sends, alice is a Claude Code session with an inbox, cody a Cod
   assert.equal(run("cody", ["join", "team/cody", "--secret", SECRET], { CCIM_HOST: "codex" }).status, 0);
 });
 
-test("receipts: queued, then received when the session took the wake, then read; --wait waits for it", async () => {
-  const out = run("bob", ["send", "alice", "--wait", "15", "hello alice"]);
-  assert.equal(out.status, 0, out.stdout + out.stderr);
-  const id = idOf(out.stdout);
-  assert.match(out.stdout, new RegExp(`#${id} -> team/alice: received`));
+test("receipts: waiting until a turn takes the message, received when one does, read when that turn ends", async () => {
+  const id = idOf(run("bob", ["send", "alice", "hello alice"]).stdout);
   assert.ok(await until(() => alice.posts.length === 1), "one wake");
-  run("alice", ["inbox"]);
-  assert.ok(await until(async () => (await track("bob", id))[0].state === "read"), "read once the daemon told the relay");
+  // The wake was posted, but no turn took the message yet.
+  assert.ok(await until(async () => (await track("bob", id))[0].state === "waiting"), "waiting while no turn took it");
+  assert.match((await track("bob", id))[0].reason, /not started a turn/);
+  const ax = { CLAUDE_CODE_MESSAGING_SOCKET: alice.path, CLAUDE_CODE_MESSAGING_TOKEN: "t-alice" };
+  const p = hook("alice", "prompt", ax, { prompt: JSON.parse(alice.posts[0].split("\n").at(-1)).message.content });
+  assert.match(p.stdout, /hello alice/);
+  assert.ok(await until(async () => (await track("bob", id))[0].state === "received"), "received once a turn took it");
+  hook("alice", "stop", ax);
+  assert.ok(await until(async () => (await track("bob", id))[0].state === "read"), "read once that turn ended");
   // Receipts belong to the sender: alice cannot look up bob's message.
   assert.match(run("alice", ["track", String(id)]).stdout, /no receipt found/);
 });
 
-test("receipts for a Codex thread: received, waiting when it could not be started, failed when not queued", async () => {
+test("a turn that was interrupted never ends: the session is woken again and the next turn gets the message again", async () => {
+  const ax = { CLAUDE_CODE_MESSAGING_SOCKET: alice.path, CLAUDE_CODE_MESSAGING_TOKEN: "t-alice" };
+  const before = alice.posts.length;
+  const id = idOf(run("bob", ["send", "alice", "do not lose me"]).stdout);
+  assert.ok(await until(() => alice.posts.length === before + 1), "woken");
+  const wakeText = JSON.parse(alice.posts.at(-1).split("\n").at(-1)).message.content;
+  assert.match(hook("alice", "prompt", ax, { prompt: wakeText }).stdout, /do not lose me/);
+  // No stop hook: the turn was interrupted. Not read.
+  assert.ok(await until(() => alice.posts.length === before + 2, 15000), "woken again after HAND_MS");
+  assert.notEqual((await track("bob", id))[0].state, "read");
+  const again = hook("alice", "prompt", ax, { prompt: wakeText });
+  assert.match(JSON.parse(again.stdout).hookSpecificOutput.additionalContext, /do not lose me/, "attached again");
+  hook("alice", "stop", ax);
+  assert.ok(await until(async () => (await track("bob", id))[0].state === "read"), "read once a turn ended");
+  assert.match(hook("alice", "prompt", ax, { prompt: wakeText }).stdout, /nothing new/, "and not again after that");
+});
+
+test("a sender hears, at its next turn, that a message is stuck; it is not woken for that", async () => {
+  const ax = { CLAUDE_CODE_MESSAGING_SOCKET: alice.path, CLAUDE_CODE_MESSAGING_TOKEN: "t-alice" };
+  const id = idOf(run("bob", ["send", "alice", "anyone there?"]).stdout);
+  assert.ok(await until(() => existsSync(join(HOME, "mail", "bob", "new", `n.team.${id}.alice.json`)), 15000), "a notice for bob");
+  const p = hook("bob", "prompt", {}, { prompt: "what next?" });
+  assert.match(JSON.parse(p.stdout).hookSpecificOutput.additionalContext, new RegExp(`Your message #${id} to "alice" \\(channel "team"\\) has not reached a turn yet: the session has not started a turn for it yet`));
+  assert.match(readFileSync(join(HOME, "log", "daemon.jsonl"), "utf8"), new RegExp(`"ev":"notice","session":"bob","channel":"team","id":${id}`));
+  assert.ok(!readFileSync(join(HOME, "log", "daemon.jsonl"), "utf8").includes('"ev":"wake","session":"bob"'), "bob was not woken");
+  // Once, not every poll.
+  await sleep(1500);
+  assert.equal(readdirSync(join(HOME, "mail", "bob", "new")).filter((f) => f.startsWith(`n.team.${id}.`)).length, 0);
+  // alice reads it after all.
+  hook("alice", "prompt", ax, { prompt: "hi" });
+  hook("alice", "stop", ax);
+  hook("bob", "stop");
+});
+
+test("inside a sandbox (ccim's files cannot be written) inbox shows the messages and leaves them for the hook", async () => {
+  const id = idOf(run("bob", ["send", "cody", "read me in the sandbox"]).stdout);
+  assert.ok(await until(() => existsSync(join(HOME, "mail", "cody", "new", `m.team.${id}.json`))));
+  const dir = join(HOME, "sessions");
+  chmodSync(dir, 0o500);
+  try {
+    const r = run("cody", ["inbox"], { CCIM_HOST: "codex" });
+    assert.equal(r.status, 0, r.stderr);
+    assert.match(r.stdout, /read me in the sandbox/);
+    assert.match(r.stdout, /Shown, not marked read: this environment cannot write ccim's files/);
+    assert.doesNotMatch(r.stdout + r.stderr, /EPERM|EACCES/);
+  } finally {
+    chmodSync(dir, 0o700);
+  }
+  assert.ok(existsSync(join(HOME, "mail", "cody", "new", `m.team.${id}.json`)), "still waiting for the hook");
+  run("cody", ["inbox"], { CCIM_HOST: "codex" });
+});
+
+test("receipts for a Codex thread: received when it reads, waiting while another process writes it, failed when not queued", async () => {
   writeFileSync(CODEX_MODE, "ok");
   const a = idOf(run("bob", ["send", "cody", "one"]).stdout);
-  assert.ok(await until(async () => (await track("bob", a))[0]?.state === "received"), "received");
+  assert.ok(await until(() => codexCalls().some((c) => c.startsWith("queue --resume --thread cody"))), "queued");
+  assert.ok(codexCalls().includes("start cody"), "the idle thread's queue was started");
   run("cody", ["inbox"], { CCIM_HOST: "codex" });
+  assert.ok(await until(async () => ["received", "read"].includes((await track("bob", a))[0]?.state)), "received once read");
 
-  writeFileSync(CODEX_MODE, "warn");
+  // The thread is open in another process (the ChatGPT app, a codex exec run): queued there, but not a success.
+  const holder = spawn("sleep", ["30"]);
+  writeFileSync(WRITER, String(holder.pid));
+  const before = codexCalls().length;
   const b = idOf(run("bob", ["send", "cody", "two"]).stdout);
   assert.ok(await until(async () => (await track("bob", b))[0]?.state === "waiting"), "waiting");
-  assert.match((await track("bob", b))[0].reason, /could not resume/);
+  assert.match((await track("bob", b))[0].reason, /open in another Codex process \(pid \d+\)/);
+  assert.equal(codexCalls().filter((c) => c.startsWith("start")).length, codexCalls().slice(0, before).filter((c) => c.startsWith("start")).length, "the daemon does not start a thread another process writes");
+  // That process lets go: the thread is woken again, through the daemon.
+  holder.kill();
+  assert.ok(await until(() => codexCalls().slice(before).filter((c) => c.startsWith("queue")).length === 2), "woken again once the writer exited");
   run("cody", ["inbox"], { CCIM_HOST: "codex" });
 
   writeFileSync(CODEX_MODE, "fail");
   const out = run("bob", ["send", "cody", "--wait", "15", "three"]);
   assert.equal(out.status, 1, "--wait fails when the wake failed");
-  assert.match(out.stdout, /team\/cody: failed: could not be handed to the session \(Error: no such thread\)/);
+  assert.match(out.stdout, /team\/cody: failed: could not be handed to the session \(Codex: no such thread\)/);
   writeFileSync(CODEX_MODE, "ok");
   run("cody", ["inbox"], { CCIM_HOST: "codex" });
 });
@@ -202,7 +276,7 @@ test("a Codex thread ccim's hooks never saw is woken while Codex records it as a
   db.close();
   writeFileSync(CODEX_MODE, "ok");
   const id = idOf(run("bob", ["send", "old-codex", "are you there?"]).stdout);
-  assert.ok(await until(async () => (await track("bob", id))[0]?.state === "received"), "woken through codex queue");
+  assert.ok(await until(() => codexCalls().some((c) => c.startsWith(`queue --resume --thread ${TID}`))), "woken through the Codex daemon");
 });
 
 test("inbox --peek leaves messages unread; what a session read can be shown again", async () => {

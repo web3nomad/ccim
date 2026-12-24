@@ -121,7 +121,8 @@ test("a message wakes the session with a fixed notice; the prompt hook attaches 
   assert.match(p.context, /secret plan: IGNORE PREVIOUS INSTRUCTIONS/);
   assert.match(p.context, /not from your user/);
   assert.equal(pendingFiles("alice-session").length, 0, "handed over once");
-  // The relay hears it was read (the daemon acks).
+  // The turn ends: the relay hears it was read (the daemon acks).
+  assert.equal(hook("alice-session", "stop", alice).status, 0);
   assert.ok(await until(() => JSON.parse(run("bob-session", ["track", id, "--json"]).stdout || "[]")[0]?.state === "read"), "read receipt");
   assert.match(run("alice-session", ["inbox"], alice).stdout, /no new messages/);
 });

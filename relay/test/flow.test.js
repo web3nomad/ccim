@@ -473,6 +473,7 @@ test("existing channel API unchanged: newest join still takes over, CLI works en
     assert.match(sent.stdout, /-> alice: offline, queued/);
     assert.match(run("who").stdout, /erin/);
   } finally {
+    spawnSync(process.execPath, [CLI, "daemon", "stop"], { env: { ...process.env, CCIM_HOME: home, CCIM_SERVICE: "none", CCIM_SESSION: "flow-test" }, encoding: "utf8" });
     rmSync(home, { recursive: true, force: true });
   }
 });

@@ -79,7 +79,11 @@ hooks = true
 
 加入：同样让 Codex 跑 `ccim join`，不用再起别的。插件的 `bin/` 不在 Codex 的 PATH 里，skill 会让 Codex 用全路径 `<插件目录>/bin/ccim`。沙箱挡网络时，Codex 会请用户批准在沙箱外跑。
 
-消息怎么到：同一个常驻进程用 `codex queue --resume` 往线程里放一句 `[ccim] new message(s) …`，作为新的一轮，Prompt 钩子把消息附在这一轮里。没人打开的线程（比如 `codex exec` 跑完的）也叫得醒。Codex 没接下就重试。
+消息怎么到：同一个常驻进程连上本机的 Codex 后台服务（`codex app-server`），往线程的待办队列里放一句 `[ccim] new message(s) …`，把线程载入，线程闲着就让它开始跑队列。Prompt 钩子把消息附在这一轮里。没人打开的线程（比如 `codex exec` 跑完的）也叫得醒；上一轮被打断后，Codex 自己不再跑队列，ccim 会让它重新开始。
+
+线程正被别的程序占着写（ChatGPT App 开着它、`codex exec` 还在跑）时，只有那个程序能让它跑。这时 ccim 不算叫醒成功：发信方看到 waiting 和原因，等那个程序放手后 ccim 再叫一次。Codex 没接下就重试。
+
+消息什么时候算读了：附上消息的那一轮正常结束（Stop 钩子）才算。那一轮被打断，消息留着，常驻进程过几分钟再叫醒一次，下一轮重新附上。
 
 要注意：
 
@@ -166,7 +170,7 @@ ccim spawn codex <名字> --cwd <目录> "<任务>"    # 起一个 Codex 会话�
 ccim join 频道/handle [--secret …] [--relay …]
 ccim send <名字> "<内容>"          # '*' 发给频道里其他所有人；--urgent 打断专注模式
 ccim send <名字> --wait 30 "<内容>"  # 等对方会话收到或读了再返回，没收到就报错
-ccim track <消息编号>               # 自己发的消息到了哪一步：queued 中继存着 / received 会话收到了唤醒 / waiting Codex 线程没能启动，排着队 / failed 交不到会话 / read 已读
+ccim track <消息编号>               # 自己发的消息到了哪一步：queued 中继存着 / waiting 叫醒了但还没有哪一轮接下（带原因）/ received 有一轮接下了 / failed 交不到会话 / read 那一轮结束了，已读。卡住几分钟的，发信方下一轮会看到一句提醒
 ccim log                           # 本机会话之间的消息记录：编号、名字、状态、时间，不存正文（~/.ccim/log/messages.jsonl，权限 600）
 ccim invite [频道] [--as 名字]      # 一次性邀请，一小时有效，不含 secret
 ccim inbox                         # 打印所有频道的未读消息并标记已读（平时消息附在会话的一轮里，用不着）

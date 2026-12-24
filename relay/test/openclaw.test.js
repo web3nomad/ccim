@@ -91,15 +91,16 @@ test("a message wakes the OpenClaw session with a note that says how to read it,
   assert.ok(await until(() => /read/.test(run("alice", ["track", "1"]).stdout)), run("alice", ["track", "1"]).stdout);
 });
 
-test("a wake OpenClaw refused is retried, and the sender sees it was received", async () => {
+test("a wake OpenClaw refused is retried, and the sender sees it was read", async () => {
   writeFileSync(FAILS, "2");
   const before = calls().length;
   run("alice", ["send", "gea", "second"]);
   assert.ok(await until(() => calls().length >= before + 3, 20000), "two failures, then delivered");
   assert.equal(readFileSync(FAILS, "utf8").trim(), "0");
   assert.match(readFileSync(join(HOME, "log", "daemon.jsonl"), "utf8"), /"ev":"wake-failed","session":"xd-gea-openclaw".*gateway closed/);
-  assert.ok(await until(() => /received/.test(run("alice", ["track", "2"]).stdout)));
+  // The wake was taken; it counts once the session reads the message.
   assert.match(run("xd-gea-openclaw", ["inbox"]).stdout, /second/);
+  assert.ok(await until(() => /read/.test(run("alice", ["track", "2"]).stdout)));
 });
 
 test("tidy never retires it; --off makes it a plain CLI again", () => {

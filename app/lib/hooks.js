@@ -4,7 +4,9 @@
 //   start   record the session, join the auto-join channel, make sure the daemon runs
 //   prompt  the one place messages are handed to a session: attach what waits in its mail folder to this turn, or
 //           stop a wake turn that has nothing left to hand over. A turn a person started is marked for the relay.
-//   stop    mark that a turn ended (the daemon then fetches what focus mode held back)
+//           Messages an interrupted turn had are attached again.
+//   stop    the turn ended: what it was handed is read now. Marks that a turn ended (the daemon then fetches what
+//           focus mode held back)
 //   end     a Claude Code session that ends is no longer reachable
 const { fs, VERSION, readJson, autoConfig, newer, HOME, path } = require("./base");
 const { setSelf, loadSession, saveSession, newSession, sessionFile, touch, bindingsOf } = require("./sessions");
@@ -81,12 +83,16 @@ async function hook(args) {
   saveSession(sid, touch(me, s));
   ensureDaemon();
 
-  if (event === "stop") return mail.mark(sid, "turn");
+  if (event === "stop") {
+    mail.finish(sid);
+    return mail.mark(sid, "turn");
+  }
   if (event !== "prompt") return;
 
   const wakeTurn = isWake(input.prompt);
   if (!wakeTurn) mail.mark(sid, "human");
-  const taken = mail.take(sid, mail.pending(sid));
+  // Still in hand/: the turn they were attached to never ended (it was interrupted).
+  const taken = [...mail.handing(sid), ...mail.hand(sid, mail.pending(sid))];
   if (taken.length) {
     return out({ hookSpecificOutput: { hookEventName: "UserPromptSubmit", additionalContext: formatItems(taken, { host: client }) } });
   }

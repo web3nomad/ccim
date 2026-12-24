@@ -191,6 +191,9 @@ const commands = {
     const where = bindingsOf(s).length > 1 ? `${b.channel}/` : "";
     for (const [h, d] of Object.entries(res.delivery)) console.log(`[ccim] #${res.id} -> ${where}${h}: ${notes[d]}`);
     if (!res.duplicate) logEvent({ ev: "sent", channel: b.channel, id: res.id, from: { session: me.id, handle: b.handle }, to: Object.keys(res.delivery), delivery: res.delivery });
+    // Followed by the daemon: the sender hears when it is stuck. Not a broadcast, and not a message that waits for
+    // someone offline or in focus mode (the line above said so).
+    if (!res.duplicate && handle !== "*") for (const [h, d] of Object.entries(res.delivery)) if (d === "delivered") { try { mail.noteSent(me.id, b.channel, res.id, h); } catch {} }
     if (!wait) return;
     // Waits until every recipient's session took the wake (or read it). A failure or the time running out is an error.
     const deadline = Date.now() + wait * 1000;
@@ -279,14 +282,17 @@ const commands = {
   // Prints the messages waiting for this session and hands them over. --peek prints them and leaves them waiting.
   async inbox(args = []) {
     const { me, s } = needBindings();
-    const peek = args.includes("--peek");
-    saveSession(me.id, touch(me, s));
+    let peek = args.includes("--peek");
+    // Inside a sandbox the folder can be read but not written: show the messages, leave them for the hook.
+    let readOnly = false;
+    try { saveSession(me.id, touch(me, s)); } catch (e) { if (!["EPERM", "EACCES", "EROFS"].includes(e.code)) throw e; readOnly = peek = true; }
     if (wakeable(me, s)) {
       ensureDaemon();
       // Whatever the relay still holds (the daemon may not have been connected for this session yet).
-      await syncFromRelay(me.id, s).catch(() => {});
+      if (!readOnly) await syncFromRelay(me.id, s).catch(() => {});
       const items = mail.pending(me.id);
       if (!items.length) return console.log("[ccim] no new messages.");
+      if (readOnly) return console.log(formatItems(items, { title: "unread", host: me.host }) + "\n[ccim] Shown, not marked read: this environment cannot write ccim's files (a sandbox?). ccim's hook attaches them to this session's next turn.");
       if (peek) return console.log(formatItems(items, { title: "unread (left unread, --peek)", host: me.host }));
       return console.log(formatItems(mail.take(me.id, items), { host: me.host }));
     }
@@ -308,7 +314,7 @@ const commands = {
     const me = needSelf();
     const channel = flag(args, "--channel");
     const ids = args.filter((a, i) => /^#?\d+$/.test(a) && !["--channel", "--last"].includes(args[i - 1])).map((a) => Number(a.replace("#", "")));
-    let read = mail.delivered(me.id).filter((m) => m.kind === "msg" && (!channel || m.channel === channel));
+    let read = mail.delivered(me.id).concat(mail.handing(me.id).map((it) => ({ ...it, readAt: it.handedAt }))).filter((m) => m.kind === "msg" && (!channel || m.channel === channel));
     read = ids.length ? read.filter((m) => ids.includes(m.id)) : read.slice(-Number(flag(args, "--last") || 10));
     if (!read.length) return console.log(ids.length ? `[ccim] this session has not read ${ids.map((i) => `#${i}`).join(", ")}${channel ? ` in channel "${channel}"` : ""} in the last ${mail.READ_DAYS} days.` : `[ccim] this session has read no messages in the last ${mail.READ_DAYS} days.`);
     console.log(formatItems(read, { title: "already read (shown again)", host: me.host }));

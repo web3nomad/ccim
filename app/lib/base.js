@@ -28,6 +28,16 @@ const T = {
   // How often the daemon reads Claude Code's list of background sessions, and how long a respawned session gets to
   // come up before the wake counts as failed.
   AGENTS_MS: env("CCIM_AGENTS_MS", 30000),
+  // A message this machine's session sent that is still not taken by a turn after this long: the sender is told
+  // (attached to its next turn). Followed for SENT_KEEP_MS at most.
+  NOTICE_MS: env("CCIM_NOTICE_MS", 180000),
+  SENT_KEEP_MS: env("CCIM_SENT_KEEP_MS", 86400000),
+  SENT_POLL_MS: env("CCIM_SENT_POLL_MS", 30000),
+  // A wake no turn took within this long is reported to the sender as waiting.
+  CONFIRM_MS: env("CCIM_CONFIRM_MS", 60000),
+  // Messages attached to a turn that did not end within this long (it was interrupted) get the session woken again;
+  // its next turn attaches them again.
+  HAND_MS: env("CCIM_HAND_MS", 180000),
   RESPAWN_MS: env("CCIM_RESPAWN_MS", 60000),
   // A session that joined only by itself and has no name of its own leaves after this long without activity.
   PRUNE_MS: env("CCIM_PRUNE_MS", 14 * 86400000),
@@ -46,7 +56,8 @@ const writeJson = (file, data) => {
   fs.renameSync(tmp, file);
 };
 const die = (msg) => { console.error(`[ccim] ${msg}`); process.exit(1); };
-const alive = (pid) => { try { return !!pid && (process.kill(pid, 0), true); } catch { return false; } };
+// EPERM: the process exists, but this one may not signal it (inside a sandbox, or another user's).
+const alive = (pid) => { try { return !!pid && (process.kill(pid, 0), true); } catch (e) { return e.code === "EPERM"; } };
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const flag = (args, name) => (args.includes(name) ? args[args.indexOf(name) + 1] : undefined);
 // Codex thread ids are UUIDv7: threads started close together share the first characters, so their short form is

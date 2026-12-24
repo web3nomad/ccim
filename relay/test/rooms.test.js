@@ -9,6 +9,7 @@ import { mkdtempSync, rmSync, readFileSync, writeFileSync, existsSync, chmodSync
 import { tmpdir } from "node:os";
 import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
+import { writeFakeCodex } from "./fake-codex.mjs";
 import { randomBytes } from "node:crypto";
 
 const RELAY_DIR = join(dirname(fileURLToPath(import.meta.url)), "..");
@@ -27,8 +28,7 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 let relay, relayLog = "", inbox;
 before(async () => {
   // Fails (like a busy or unreachable Codex) as many times as CODEX_FAILS says, then records the call.
-  writeFileSync(FAKE_CODEX, `#!/bin/sh\nif [ -s "${CODEX_FAILS}" ]; then n=$(cat "${CODEX_FAILS}"); if [ "$n" -gt 0 ]; then echo $((n-1)) > "${CODEX_FAILS}"; echo "Error: thread unavailable" >&2; exit 1; fi; fi\nprintf '%s\\n' "$*" >> "${CODEX_LOG}"\n`);
-  chmodSync(FAKE_CODEX, 0o755);
+  writeFakeCodex(FAKE_CODEX, { log: CODEX_LOG, fails: CODEX_FAILS });
   inbox = { path: join(work, "alice.sock"), posts: [] };
   inbox.server = createServer((c) => {
     let buf = "";
@@ -73,7 +73,8 @@ const env = (session, extra = {}) => ({
   ...extra,
 });
 const run = (session, args, extra, input) => spawnSync(process.execPath, [CLI, ...args], { env: env(session, extra), encoding: "utf8", input });
-const codexCalls = () => (existsSync(CODEX_LOG) ? readFileSync(CODEX_LOG, "utf8").trim().split("\n").filter(Boolean) : []);
+// Wake notes queued into Codex threads (the daemon's other calls, such as starting a queue, are left out).
+const codexCalls = () => (existsSync(CODEX_LOG) ? readFileSync(CODEX_LOG, "utf8").trim().split("\n").filter((l) => l.startsWith("queue")) : []);
 const posts = () => inbox.posts.map((lines) => lines.at(-1).message.content);
 async function until(cond, ms = 15000) {
   for (let t = 0; t < ms && !cond(); t += 100) await sleep(100);

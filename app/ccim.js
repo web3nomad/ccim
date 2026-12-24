@@ -11,5 +11,10 @@ if (!commands[cmd]) {
 }
 Promise.resolve(commands[cmd](args)).then(
   () => { if (!(cmd === "daemon" && args[0] === "run")) process.exit(0); },
-  (err) => (cmd === "hook" ? process.exit(0) : die(err.message)),
+  (err) => {
+    if (cmd === "hook") process.exit(0);
+    // Inside a sandbox (Codex runs a model's commands in one) ~/.ccim can be read but not written.
+    if (["EPERM", "EACCES", "EROFS"].includes(err.code)) die(`this command needs to write ccim's files (${err.path || "~/.ccim"}), which this environment does not allow (a sandbox?). New messages are attached to this session's turns by ccim's hook; to send or join, run ccim where it can write.`);
+    die(err.message);
+  },
 );

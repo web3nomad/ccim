@@ -167,16 +167,6 @@ function socketAlive(socket) {
   });
 }
 
-// Puts text into a Codex thread and asks the local Codex daemon to run it (`--resume`), so a thread nobody has open
-// still takes a turn. Returns { state, reason }: "received" (queued and the thread runs it), "waiting" (queued, but
-// Codex could not start the thread: it runs when the thread is next opened) or "failed" (not queued).
-function codexQueue(thread, text) {
-  const r = spawnSync(process.env.CCIM_CODEX || "codex", ["queue", "--resume", "--thread", thread, "--message", text], { encoding: "utf8", timeout: 30000, env: cleanEnv() });
-  const err = (r.stderr || r.error?.message || "").trim();
-  const ok = r.status === 0 && !/^Error:/m.test(err);
-  return { state: !ok ? "failed" : /resume|warn/i.test(err) ? "waiting" : "received", reason: err || undefined };
-}
-
 // ---- OpenClaw ----------------------------------------------------------------------------------------------------
 // An OpenClaw session (for example the agent behind a Feishu group) is named by its session key, which survives a
 // reset; the session id it maps to changes then, so it is looked up at every wake. `openclaw agent` runs one turn in
@@ -230,14 +220,19 @@ function claudeRespawn(id) {
   });
 }
 
+// Hands the notice to the session's client. { state: "queued" } when the client has it (it counts once a turn takes
+// the messages), "waiting" when another process holds a Codex thread, "failed" otherwise; with a reason.
 async function wake(s, sid, text) {
-  if (s.host === "codex") return codexQueue(sid, text);
-  if (s.host === "openclaw" && s.openclaw) return openclawWake(s.openclaw, text);
-  if (s.inbox?.socket && (await postToInbox(s.inbox.socket, s.inbox.token, text))) return { state: "received" };
+  if (s.host === "codex") return require("./codex").codexWake(sid, text);
+  if (s.host === "openclaw" && s.openclaw) {
+    const r = await openclawWake(s.openclaw, text);
+    return r.state === "failed" ? r : { ...r, state: "queued" };
+  }
+  if (s.inbox?.socket && (await postToInbox(s.inbox.socket, s.inbox.token, text))) return { state: "queued" };
   return { state: "failed", reason: "the session's inbox did not take the wake" };
 }
 
 module.exports = {
   claudeAgents, claudeAgentsAsync, claudeRespawn, codexThreads, nativeName, isHelperSource, codexJoinsByItself, autoJoin, claimSpawn, adoptByName,
-  WAKE_PREFIX, WAKE_TEXT, postToInbox, socketAlive, codexQueue, wake, bindingsOf, openclawSessionId, findOpenclaw,
+  WAKE_PREFIX, WAKE_TEXT, postToInbox, socketAlive, wake, bindingsOf, openclawSessionId, findOpenclaw,
 };

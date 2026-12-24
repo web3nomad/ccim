@@ -11,6 +11,7 @@ import { mkdtempSync, rmSync, readFileSync, writeFileSync, existsSync, chmodSync
 import { tmpdir } from "node:os";
 import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
+import { writeFakeCodex } from "./fake-codex.mjs";
 import { randomBytes, randomUUID } from "node:crypto";
 
 const RELAY_DIR = join(dirname(fileURLToPath(import.meta.url)), "..");
@@ -49,9 +50,8 @@ before(async () => {
   writeFileSync(AGENTS, "[]");
   writeFileSync(FAKE_CLAUDE, `#!/bin/sh\ncat "${AGENTS}"\n`);
   // `codex exec` announces a thread and keeps running a moment, like a real task; `codex queue` is recorded.
-  writeFileSync(FAKE_CODEX, `#!/bin/sh\nprintf '%s\\n' "$*" >> "${CODEX_LOG}"\nif [ "$1" = exec ]; then echo '{"type":"thread.started","thread_id":"${THREAD}"}'; sleep 2; fi\n`);
+  writeFakeCodex(FAKE_CODEX, { log: CODEX_LOG, thread: THREAD });
   chmodSync(FAKE_CLAUDE, 0o755);
-  chmodSync(FAKE_CODEX, 0o755);
   relay = spawn(join(RELAY_DIR, "node_modules", ".bin", "wrangler"), ["dev", "--local", "--port", String(PORT), "--inspector-port", String(INSPECTOR), "--persist-to", join(work, "state"), "--show-interactive-dev-session=false"], { cwd: RELAY_DIR, stdio: ["ignore", "pipe", "pipe"] });
   relay.stdout.on("data", (d) => (relayLog += d));
   relay.stderr.on("data", (d) => (relayLog += d));

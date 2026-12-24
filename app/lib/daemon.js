@@ -123,7 +123,9 @@ async function runDaemon(args = []) {
 
   const watchers = new Map(); // key -> { id, stop }
   const sockets = new Map(); // socket path -> { ok, at }
-  const woken = new Map(); // session -> Set of mail item names it was woken for
+  // session -> Map of mail item name -> { at, writer, told }: the wakes sent for an item that no turn took yet.
+  // `writer`: another process writes the (Codex) thread; `told`: the sender heard it waits.
+  const woken = new Map();
   const timers = new Map(); // session -> pending wake timer
   const waking = new Set(); // sessions a wake is being handed to right now (an OpenClaw wake takes seconds)
   const seen = new Map(); // `${session}:turn|human` -> marker time handled
@@ -172,7 +174,7 @@ async function runDaemon(args = []) {
       const sock = loadSession(sid)?.inbox;
       if (!sock?.socket || sock.socket === old || !(await socketAlive(sock.socket))) continue;
       sockets.delete(sock.socket);
-      return (await postToInbox(sock.socket, sock.token, text)) ? { state: "received" } : { state: "failed", reason: "the session's inbox did not take the wake" };
+      return (await postToInbox(sock.socket, sock.token, text)) ? { state: "queued" } : { state: "failed", reason: "the session's inbox did not take the wake" };
     }
     return { state: "failed", reason: "the session was restarted but its inbox did not come up" };
   };
@@ -192,8 +194,10 @@ async function runDaemon(args = []) {
   const wakeOnce = async (sid, tries) => {
     const s = loadSession(sid);
     if (!s) return;
-    const done = woken.get(sid) || new Set();
-    let fresh = mail.pending(sid).filter((it) => !done.has(it.name));
+    const done = woken.get(sid) || new Map();
+    // What waits, and what an interrupted turn had (in hand/ for longer than HAND_MS: no turn ended since).
+    const stale = mail.handing(sid).filter((it) => Date.now() - it.handedAt > T.HAND_MS).map((it) => ({ ...it, name: `hand:${it.name}`, item: it.name }));
+    let fresh = [...mail.pending(sid).filter((it) => it.kind !== "notice"), ...stale].filter((it) => !done.has(it.name));
     // A room call is void once the room was paused, resumed or reopened.
     for (const it of fresh.filter((x) => x.kind === "room")) {
       const m = loadRooms(sid).memberships.find((x) => roomKey(x) === `${it.channel}/${it.room}`);
@@ -215,15 +219,82 @@ async function runDaemon(args = []) {
       timers.set(sid, setTimeout(() => { timers.delete(sid); doWake(sid, tries + 1).catch(() => {}); }, T.RETRY_MS[tries]));
       return;
     }
-    // Woken (or given up): the items are handed over by the session's next turn, whoever starts it.
-    for (const it of fresh) done.add(it.name);
+    // The wake went out (or was given up). It counts only once a turn takes the items (see follow()); until then the
+    // sender's side hears "waiting" or "failed".
+    for (const it of fresh) done.set(it.name, { at: Date.now(), writer: r.writer || null, told: r.state !== "queued" });
     woken.set(sid, done);
-    daemonLog({ ev: "wake", session: sid, state: r.state, items: fresh.length });
+    daemonLog({ ev: "wake", session: sid, state: r.state, items: fresh.length, ...(r.writer && { writer: r.writer.pid }) });
+    if (r.state !== "queued") report(sid, s, msgs, r.state, r.reason);
+  };
+
+  // Messages this machine's sessions sent: a sender hears, attached to its next turn (not woken), when one failed or
+  // no turn took it within NOTICE_MS. Followed until read, or for SENT_KEEP_MS.
+  const followSent = async () => {
+    for (const sid of mail.sessionsWithSent()) {
+      const s = loadSession(sid);
+      const recs = mail.sentList(sid);
+      if (!s) { recs.forEach(mail.sentDone); continue; }
+      for (const channel of new Set(recs.map((r) => r.channel))) {
+        const b = s.bindings[channel];
+        const mine = recs.filter((r) => r.channel === channel);
+        if (!b) { mine.forEach(mail.sentDone); continue; }
+        const res = await api(bindingApi(b, channel), "GET", `receipts?ids=${[...new Set(mine.map((r) => r.id))].slice(0, 100).join(",")}`, null, 5000).catch(() => null);
+        if (res?.status !== 200) continue;
+        for (const rec of mine) {
+          const r = res.receipts.find((x) => x.id === rec.id && x.to === rec.to);
+          const age = Date.now() - rec.at;
+          if (!r || r.state === "read" || age > T.SENT_KEEP_MS) { mail.sentDone(rec); continue; }
+          const stuck = r.state === "failed" || (r.state !== "received" && age > T.NOTICE_MS);
+          if (!stuck || rec.told) continue;
+          mail.store(sid, { kind: "notice", channel, handle: b.handle, id: rec.id, to: rec.to, state: r.state === "failed" ? "failed" : "waiting", reason: r.reason || (r.state === "queued" ? "their machine has not reported a wake" : "no turn has taken it yet"), ts: Date.now() });
+          daemonLog({ ev: "notice", session: sid, channel, id: rec.id, to: rec.to, state: r.state });
+          if (r.state === "failed") mail.sentDone(rec);
+          else mail.sentUpdate(rec, { told: true });
+        }
+      }
+    }
+  };
+
+  // Tells the relay (and this machine's log) what became of messages to a session.
+  const report = (sid, s, msgs, state, reason) => {
     for (const c of new Set(msgs.map((x) => x.channel))) {
       const ids = msgs.filter((x) => x.channel === c).map((x) => x.id);
       const b = s.bindings[c];
-      if (b) api(bindingApi(b, c), "POST", "receipt", { ids, state: r.state, reason: r.state === "received" ? undefined : r.reason }, 5000).catch(() => {});
-      logEvent({ ev: r.state, channel: c, ids, from: [...new Set(msgs.filter((x) => x.channel === c).map((x) => x.from))], to: { session: sid, handle: b?.handle }, ...(r.state !== "received" && r.reason && { reason: r.reason }) });
+      if (b) api(bindingApi(b, c), "POST", "receipt", { ids, state, reason: state === "received" ? undefined : reason }, 5000).catch(() => {});
+      logEvent({ ev: state, channel: c, ids, from: [...new Set(msgs.filter((x) => x.channel === c).map((x) => x.from))], to: { session: sid, handle: b?.handle }, ...(state !== "received" && reason && { reason }) });
+    }
+  };
+
+  // After a wake: an item a turn took was received. One no turn took within CONFIRM_MS is reported waiting, once.
+  // When the process that held a Codex thread let go, the thread is woken again.
+  const follow = (sid, s) => {
+    const done = woken.get(sid);
+    if (!done?.size) return;
+    const waitingNow = new Set(mail.pending(sid).map((it) => it.name));
+    const handNow = new Map(mail.handing(sid).map((it) => [it.name, it]));
+    const taken = [];
+    for (const [name, w] of done) {
+      const item = name.startsWith("hand:") ? name.slice(5) : name;
+      if (name.startsWith("hand:") ? !handNow.has(item) || handNow.get(item).handedAt > w.at : !waitingNow.has(name)) {
+        done.delete(name);
+        if (!name.startsWith("hand:")) taken.push(name);
+        continue;
+      }
+      if (w.writer && !alive(w.writer.pid)) {
+        done.delete(name); // woken again by the scan
+        continue;
+      }
+      if (!w.told && Date.now() - w.at > T.CONFIRM_MS) {
+        w.told = true;
+        const it = mail.pending(sid).find((x) => x.name === name);
+        const why = s.host === "codex" ? "Codex has not started a turn for it yet" : s.host === "openclaw" ? "the OpenClaw session has not read it yet" : "the session has not started a turn for it yet (it may be busy)";
+        if (it?.kind === "msg") report(sid, s, [it], "waiting", why);
+      }
+    }
+    if (taken.length) {
+      // Read already (`ccim inbox` printed them): the ack reports that.
+      const msgs = mail.handing(sid).filter((it) => it.kind === "msg" && taken.includes(it.name));
+      if (msgs.length) report(sid, s, msgs, "received");
     }
   };
 
@@ -302,13 +373,17 @@ async function runDaemon(args = []) {
   // At start, markers from before count as handled.
   for (const sid of mail.sessionsWithMail()) for (const w of ["turn", "human"]) seen.set(`${sid}:${w}`, mail.marked(sid, w));
 
-  let tidied = 0, checked = 0;
+  let tidied = 0, checked = 0, sentAt = 0;
   for (;;) {
     if (readJson(DAEMON, null)?.pid !== process.pid) break;
     if (Date.now() - tidied > T.TIDY_MS) {
       tidied = Date.now();
       await require("./tidy").tidy(false).catch(() => {});
       for (const sid of mail.sessionsWithMail()) { try { mail.prune(sid); } catch {} }
+    }
+    if (Date.now() - sentAt > T.SENT_POLL_MS) {
+      sentAt = Date.now();
+      await followSent().catch(() => {});
     }
     if (Date.now() - checked > T.UPDATE_CHECK_MS) {
       checked = Date.now();
@@ -332,8 +407,10 @@ async function runDaemon(args = []) {
         const key = `c:${sid}:${channel}:${crypto.createHash("sha256").update(String(b.token)).digest("hex").slice(0, 12)}`;
         want.set(key, () => channelWatcher(sid, channel, key, b));
       }
-      // Items that arrived while the session could not be woken.
-      if (mail.pending(sid).some((it) => !woken.get(sid)?.has(it.name))) scheduleWake(sid);
+      follow(sid, s);
+      // Items that arrived while the session could not be woken, and items an interrupted turn had.
+      const done = woken.get(sid);
+      if (mail.pending(sid).some((it) => it.kind !== "notice" && !done?.has(it.name)) || mail.handing(sid).some((it) => Date.now() - it.handedAt > T.HAND_MS && !done?.has(`hand:${it.name}`))) scheduleWake(sid);
     }
     for (const m of allMemberships()) {
       const s = hosts.get(m.session);
@@ -343,11 +420,6 @@ async function runDaemon(args = []) {
     }
     for (const [key, w] of watchers) if (!want.has(key)) { w.stop(); watchers.delete(key); }
     for (const [key, start] of want) if (!watchers.has(key)) watchers.set(key, start());
-    // Forget wakes for items that were handed over.
-    for (const [sid, done] of woken) {
-      const names = new Set(mail.pending(sid).map((it) => it.name));
-      for (const n of done) if (!names.has(n)) done.delete(n);
-    }
     await sleep(T.SCAN_MS);
   }
   for (const w of watchers.values()) w.stop();
