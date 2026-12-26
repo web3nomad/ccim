@@ -326,6 +326,10 @@ test("join --session names another session on this machine: a Codex thread a scr
   assert.match(q, new RegExp(`^queue --resume --thread ${THREAD} --message \\[ccim\\] new message\\(s\\) in channel "team-a" for "fix-login"`));
   assert.ok(!q.includes("how is it going"), "only the notice goes into Codex");
   assert.match(run("bob", ["join", "team-a/nobody", "--session", "no-such-session"]).stderr, /no session "no-such-session" on this machine/);
+  // An empty id never falls back to the session running the command.
+  const empty = run("bob", ["join", "team-a/nobody", "--session", ""]);
+  assert.match(empty.stderr, /--session needs a session id/);
+  assert.equal(state("bob").bindings["team-a"].handle, "bob");
 });
 
 test("join --session works the same for a running Claude Code session, in another channel", async () => {

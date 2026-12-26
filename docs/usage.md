@@ -152,7 +152,7 @@ ccim 是通信基础设施，只管三件事：会话叫什么名字、在哪些
 起一个会话并给它名字，起会话的人自己来：先用 agent 自己的命令起，再用 `ccim join … --session <编号>` 起名。比如起一个 Codex 会话：
 
 ```
-codex exec --json -C <目录> "<任务>" > <日志> &    # 第一行输出 {"type":"thread.started","thread_id":"…"}
+codex exec --json -C <目录> "<任务>" < /dev/null > <日志> &    # 第一行输出 {"type":"thread.started","thread_id":"…"}；不给 < /dev/null，它会等输入、不开始
 ccim join 频道/名字 --session <thread_id>
 ```
 

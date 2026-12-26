@@ -57,8 +57,9 @@ function printReceipts(b, receipts, json) {
 // The session a command acts for: the one running it, or another session on this machine given with --session <id>.
 // ccim knows a session once its start hook ran; one that is starting right now gets a few seconds.
 async function target(args) {
+  if (!args.includes("--session")) return { me: needSelf(), own: true };
   const id = flag(args, "--session");
-  if (!id) return { me: needSelf(), own: true };
+  if (!id || id.startsWith("-")) die("--session needs a session id (a Claude Code session id or a Codex thread id)");
   for (let i = 0; i < 100; i++) {
     const s = loadSession(id);
     if (s) return { me: { id, host: s.host }, own: false };
