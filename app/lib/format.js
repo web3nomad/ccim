@@ -83,9 +83,10 @@ function formatRoom(m, snap) {
 }
 
 // ---- The line a session starts with ------------------------------------------------------------------------------
-function startLine({ where, latest, running }) {
+function startLine({ where, latest, running, unreachable = [] }) {
   const update = latest && latest !== running ? ` ccim ${latest} is available (this machine runs ${running}); \`ccim update\` installs it.` : "";
-  return `ccim: this session is joined to ${where}. New messages are attached to its turns as they arrive.${update}`;
+  const down = unreachable.map((u) => ` ccim cannot reach relay ${u.relay} since ${new Date(u.since).toLocaleString()}; no messages arrive from it until it can (\`ccim doctor\`).`).join("");
+  return `ccim: this session is joined to ${where}. New messages are attached to its turns as they arrive.${update}${down}`;
 }
 
 module.exports = { WAKE_PREFIX, DELIVERED, wakeNote, formatItems, roomCall, formatRoom, startLine };

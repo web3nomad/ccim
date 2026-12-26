@@ -1,7 +1,7 @@
 "use strict";
 // What Claude Code and Codex themselves record about their sessions, and how a session is woken (Claude Code, Codex,
 // OpenClaw).
-const { fs, os, path, slug, shortId, cleanEnv, credOf, loadConfig, relayOf, autoConfig } = require("./base");
+const { fs, os, path, slug, shortId, cleanEnv, credOf, loadConfig, relayIn, autoConfig } = require("./base");
 const { spawnSync } = require("child_process");
 const { allSessions, saveSession, newSession, sessionFile, bindingsOf, bindingApi, api } = require("./sessions");
 const mail = require("./mail");
@@ -72,7 +72,7 @@ async function autoJoin(sid, s) {
   const config = loadConfig();
   const cred = credOf(config, auto.channel);
   if (!cred) return;
-  const relay = relayOf(config);
+  const relay = relayIn(config.channels[auto.channel]);
   const base = slug(s.name) || `${s.host}-${shortId(s.host, sid)}`;
   for (const handle of [base, `${base.slice(0, 27)}-${String(sid).replace(/-/g, "").slice(-4)}`]) {
     const res = await api({ relay, channel: auto.channel, ...cred }, "POST", "join", { handle, ifAbsent: true, mustExist: true }, 4000).catch(() => null);

@@ -8,12 +8,16 @@
 
 | 地址 | 什么时候用 |
 |---|---|
-| `https://ccim-relay.web3nomad-eth.workers.dev` | 默认值，写在程序里（`app/lib/base.js`），不用配置 |
-| `https://ccim.web3nomad.com` | 国内网络（`workers.dev` 常被 DNS 污染）；远程 MCP 只在这个地址 |
+| `https://ccim.web3nomad.com` | 默认值，写在程序里（`app/lib/base.js`），不用配置。国内外都能连；远程 MCP 只在这个地址 |
+| `https://ccim-relay.web3nomad-eth.workers.dev` | 0.9.8 及以前的默认值。国内网络常连不上（DNS 污染） |
 
 `ccim.web3nomad.com` 开着 Cloudflare 的 Browser Integrity Check，按路径加方法放行了 ccim 用到的地址：`/c/*`（CLI，以及安装和升级程序用的 `/c/_client/`）、`POST /mcp`、OAuth 的发现和 token 接口。新增别的路径，不在放行规则里会被 1010 拦下，要先改规则。
 
-换地址：`join` 时加 `--relay <url>`，或设环境变量 `CCIM_RELAY`。`join` 会把地址写进 `~/.ccim/config.json`，之后的命令都用它。
+本机用哪个地址连 relay，只记在一处：`~/.ccim/config.json` 的 `relay`（没写就用默认值；环境变量 `CCIM_RELAY` 优先）。会话记录、讨论组记录、频道 secret 都不另存地址，改了这一处，重启常驻进程（`ccim daemon restart`）后全部换过去。
+
+频道在别人部署的 relay 上时（别人的邀请，或 `join` 时加 `--relay <url>`），那个频道的记录里才存它的地址。是不是同一个 relay，由 relay 自己回答（`/c/_relay` 返回它的编号），所以同一个 relay 的另一个地址不会被当成别的 relay。
+
+常驻进程连不上某个 relay 时，`ccim doctor` 和 Claude Code 会话启动时的那行字会写出从什么时候起连不上。
 
 ## 所有客户端都一样的
 

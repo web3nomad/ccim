@@ -44,6 +44,9 @@ export default {
     if (path.startsWith("/.well-known/oauth-") || path.startsWith("/oauth/")) return handleOAuth(req, env);
     if (path === "/admin/channels") return adminChannels(req, env);
     if (path.startsWith("/c/_client/")) return serveClient(path.slice("/c/_client/".length));
+    // Which relay this is, so a machine can tell that two addresses reach the same relay. The id of a name no channel
+    // can have: the same for every address of this deployment, different for every other deployment.
+    if (path === "/c/_relay") return json(200, { id: env.CHANNEL.idFromName("_relay").toString() }, { "cache-control": "no-store" });
     const m = new URL(req.url).pathname.match(/^\/c\/([^/]+)\/([a-z-]+)$/);
     if (!m) return json(404, { error: "not_found" });
     if (!NAME.test(m[1])) return json(400, { error: "bad_channel_name" });

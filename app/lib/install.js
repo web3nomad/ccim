@@ -7,7 +7,7 @@
 // The relay hands out the program (/c/_client/), so a machine installs and updates from the relay it uses.
 const crypto = require("crypto");
 const { spawnSync } = require("child_process");
-const { fs, os, path, HOME, VERSION, DEFAULT_RELAY, readJson, writeJson, die, newer, loadConfig, alive } = require("./base");
+const { fs, os, path, HOME, VERSION, DEFAULT_RELAY, CONFIG: CONFIG_FILE, readJson, writeJson, die, newer, loadConfig, alive, relayOf, relayToStore } = require("./base");
 const service = require("./service");
 
 const APP = path.join(HOME, "app");
@@ -16,11 +16,11 @@ const ENTRY = path.join(CURRENT, "ccim.js");
 const INSTALLED = path.join(HOME, "installed.json");
 const LATEST = path.join(HOME, "latest.json");
 const STATE = path.join(HOME, "state.json");
-const LAYOUT = 4;
+const LAYOUT = 5;
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const HERE = path.join(__dirname, "..");
 const sha256 = (s) => crypto.createHash("sha256").update(s).digest("hex");
-const relays = () => [...new Set([process.env.CCIM_RELAY, loadConfig().relay, DEFAULT_RELAY, "https://ccim.web3nomad.com"].filter(Boolean).map((r) => r.replace(/\/$/, "")))];
+const relays = () => [...new Set([process.env.CCIM_RELAY, loadConfig().relay, DEFAULT_RELAY].filter(Boolean).map((r) => r.replace(/\/$/, "")))];
 // Running from app/<version>/ (an installed copy), not from a checkout of the repository.
 // Real paths: ~/.ccim is often a symbolic link (into a dotfiles repository, or /var -> /private/var on macOS).
 const real = (p) => { try { return fs.realpathSync(p); } catch { return path.resolve(p); } };
@@ -152,7 +152,8 @@ function relinkPlugins() {
 // ---- migrate -----------------------------------------------------------------------------------------------------
 // Homes written by ccim 0.8 and earlier: session files of older formats with copies of their bindings in bindings/,
 // read messages in read/, and waker processes of 0.6 that each session ran for itself. Homes of 0.9.0-0.9.5 (layout
-// 3): Claude Code session files without their kind, and the spawn/ folder of `ccim spawn`.
+// 3): Claude Code session files without their kind, and the spawn/ folder of `ccim spawn`. Homes of 0.9.6-0.9.8
+// (layout 4): every binding and room membership with its own copy of the relay address.
 async function migrate() {
   if ((readJson(STATE, {}).layout || 0) >= LAYOUT) return null;
   const { saveSession } = require("./sessions");
@@ -228,6 +229,26 @@ async function migrate() {
   }
   if (k) done.push(`${k} session record(s) completed from the clients' records`);
   fs.rmSync(path.join(HOME, "spawn"), { recursive: true, force: true });
+  // Records on this machine's relay store no address any more. The default address ccim had until 0.9.8 is the same
+  // relay as the default now; a machine that set it only took it from the old default or an invite of that time.
+  const OLD_DEFAULT = "https://ccim-relay.web3nomad-eth.workers.dev";
+  const config = readJson(CONFIG_FILE, null);
+  if (config?.relay?.replace(/\/$/, "") === OLD_DEFAULT) { delete config.relay; writeJson(CONFIG_FILE, config); done.push("relay address set to the new default"); }
+  const home = relayOf();
+  const same = async (addr) => addr === home || (addr === OLD_DEFAULT && home === DEFAULT_RELAY) || !(await relayToStore(addr));
+  const rooms = require("./rooms");
+  let a = 0;
+  // Saving writes no address for this machine's relay.
+  for (const [sid] of allSessions()) {
+    const s = loadSession(sid);
+    for (const b of Object.values(s.bindings)) if (await same(b.relay)) b.relay = home;
+    saveSession(sid, s);
+    const r = rooms.loadRooms(sid);
+    for (const m of r.memberships) if (await same(m.relay)) m.relay = home;
+    if (r.memberships.length) rooms.saveRooms(sid, r);
+    if (Object.keys(s.bindings).length || r.memberships.length) a++;
+  }
+  if (a) done.push(`${a} session record(s) use the relay address in config.json`);
   writeJson(STATE, { layout: LAYOUT, migratedAt: Date.now() });
   return done.join(", ") || "nothing to change";
 }
@@ -248,6 +269,7 @@ async function doctor() {
   else lines.push("--  service: none on this system; hooks start the daemon");
   const d = require("./daemon").running();
   ok(!!d && d.version === VERSION, d ? `daemon: pid ${d.pid}, ccim ${d.version}${d.service ? ", the service's" : ""}` : "daemon: not running", d ? "run `ccim daemon restart`" : "run `ccim daemon start`");
+  for (const u of require("./daemon").unreachable()) ok(false, `relay ${u.relay}: the daemon cannot reach it since ${new Date(u.since).toLocaleString()}`, `check the network. If this machine reaches the relay at another address, set "relay" in ${path.join(HOME, "config.json")} to it`);
   const seen = readJson(path.join(HOME, "hooks-seen.json"), {});
   const ago = (t) => (t ? `${Math.round((Date.now() - t) / 60000)} min ago` : "never");
   lines.push(`--  hooks last ran: Claude Code ${ago(seen.claude)}, Codex ${ago(seen.codex)}`);

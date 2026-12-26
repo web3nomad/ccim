@@ -1,6 +1,6 @@
 "use strict";
 // Which session a command belongs to, what this machine keeps about each session, and the relay API.
-const { fs, path, HOME, spawnSync, readJson, writeJson, die } = { ...require("./base"), spawnSync: require("child_process").spawnSync };
+const { fs, path, HOME, spawnSync, readJson, writeJson, die, relayIn, relayField } = { ...require("./base"), spawnSync: require("child_process").spawnSync };
 
 // ---- Which session is this ---------------------------------------------------------------------------------------
 // Hooks are told their client (`--client claude|codex` in each plugin's hook file) and get the session id on stdin.
@@ -65,11 +65,11 @@ function loadSession(sid) {
   if (!sid) return null;
   const raw = readJson(sessionFile(sid), null);
   if (!raw) return null;
-  return { host: raw.host, kind: raw.kind, name: raw.name, cwd: raw.cwd, inbox: raw.inbox || null, openclaw: raw.openclaw || undefined, seenAt: raw.seenAt || 0, endedAt: raw.endedAt || undefined, autoOff: !!raw.autoOff, bindings: { ...(raw.bindings || {}) } };
+  return { host: raw.host, kind: raw.kind, name: raw.name, cwd: raw.cwd, inbox: raw.inbox || null, openclaw: raw.openclaw || undefined, seenAt: raw.seenAt || 0, endedAt: raw.endedAt || undefined, autoOff: !!raw.autoOff, bindings: Object.fromEntries(Object.entries(raw.bindings || {}).map(([c, b]) => [c, { ...b, relay: relayIn(b) }])) };
 }
 
 function saveSession(sid, s) {
-  writeJson(sessionFile(sid), { v: 3, host: s.host, kind: s.kind || undefined, name: s.name, cwd: s.cwd, inbox: s.inbox || null, openclaw: s.openclaw || undefined, seenAt: s.seenAt || 0, endedAt: s.endedAt || undefined, autoOff: s.autoOff || undefined, bindings: s.bindings });
+  writeJson(sessionFile(sid), { v: 3, host: s.host, kind: s.kind || undefined, name: s.name, cwd: s.cwd, inbox: s.inbox || null, openclaw: s.openclaw || undefined, seenAt: s.seenAt || 0, endedAt: s.endedAt || undefined, autoOff: s.autoOff || undefined, bindings: Object.fromEntries(Object.entries(s.bindings).map(([c, b]) => [c, { ...b, relay: relayField(b.relay) }])) });
 }
 
 const newSession = (host) => ({ host, inbox: null, seenAt: 0, autoOff: false, bindings: {} });

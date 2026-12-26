@@ -16,6 +16,15 @@ const { allMemberships, loadRooms, roomKey, roomApi, dropMembership } = require(
 const mail = require("./mail");
 
 const DAEMON = path.join(HOME, "daemon.json");
+// Whether the daemon reaches each relay it connects to: { pid, relays: { <address>: { up, since } } }. Written when
+// that changes; it counts only while the daemon that wrote it runs.
+const LINKS = path.join(HOME, "relays.json");
+const unreachable = () => {
+  const d = running();
+  const l = d && readJson(LINKS, null);
+  if (!l || l.pid !== d.pid) return [];
+  return Object.entries(l.relays || {}).filter(([, x]) => x.up === false).map(([relay, x]) => ({ relay, since: x.since }));
+};
 const DAEMON_LOCK = path.join(HOME, "daemon.lock");
 const ENTRY = path.join(__dirname, "..", "ccim.js");
 
@@ -79,6 +88,7 @@ const connect = (url, token, label, onMessage, conn) =>
     const opening = setTimeout(() => finish(1006), T.CONNECT_MS);
     ws.onopen = () => {
       wasOpen = true;
+      conn.opened?.();
       clearTimeout(opening);
       daemonLog({ ev: "open", ...label });
       ping = setInterval(() => {
@@ -123,6 +133,8 @@ async function runDaemon(args = []) {
   daemonLog({ ev: "started", version: VERSION, service });
 
   const watchers = new Map(); // key -> { id, stop }
+  const links = new Map(); // relay address -> { open: connections open now, up, since }
+  const saveLinks = () => writeJson(LINKS, { pid: process.pid, relays: Object.fromEntries([...links].filter(([, x]) => x.up !== null).map(([r, x]) => [r, { up: x.up, since: x.since }])) });
   const sockets = new Map(); // socket path -> { ok, at }
   // session -> Map of mail item name -> { at, writer, told }: the wakes sent for an item that no turn took yet.
   // `writer`: another process writes the (Codex) thread; `told`: the sender heard it waits.
@@ -300,13 +312,18 @@ async function runDaemon(args = []) {
 
   // Reconnects with backoff until the watcher is stopped, `still()` says it is no longer wanted, or the relay says
   // the membership is gone (4001: taken over or left; 4003: channel deleted), which `gone(code)` handles.
-  const watch = (key, label, url, token, still, gone, onMessage) => {
+  const watch = (key, label, relay, url, token, still, gone, onMessage) => {
     const conn = { stopped: false, ws: null };
     const id = Symbol(key);
+    const l = links.get(relay) || links.set(relay, { open: 0, up: null, since: 0 }).get(relay);
+    const mark = (up) => { if (l.up !== up) { l.up = up; l.since = Date.now(); saveLinks(); } };
+    conn.opened = () => { l.open++; mark(true); };
     (async () => {
       for (let backoff = 1000; !conn.stopped; backoff = Math.min(backoff * 2, 30000)) {
         if (!still()) break;
         const outcome = await connect(url, token, label, onMessage, conn);
+        if (outcome.wasOpen) l.open--;
+        else if (![4001, 4002, 4003].includes(outcome.code) && !conn.stopped && !l.open) mark(false);
         if (conn.stopped) break;
         if (outcome.code === 4001 || outcome.code === 4003) { gone(outcome.code); break; }
         if (outcome.wasOpen) backoff = 1000;
@@ -319,7 +336,7 @@ async function runDaemon(args = []) {
 
   // One connection per binding: a binding that changes (taken over by name, renamed, joined again) is a new binding.
   const channelWatcher = (sid, channel, key, b) =>
-    watch(key, { channel, handle: b.handle, session: sid }, `${b.relay.replace(/^http/, "ws")}/c/${channel}/listen?v=${VERSION}`, b.token,
+    watch(key, { channel, handle: b.handle, session: sid }, b.relay, `${b.relay.replace(/^http/, "ws")}/c/${channel}/listen?v=${VERSION}`, b.token,
       () => loadSession(sid)?.bindings?.[channel]?.token === b.token,
       (code) => {
         const s = loadSession(sid);
@@ -333,7 +350,7 @@ async function runDaemon(args = []) {
       });
 
   const roomWatcher = (sid, m, key) =>
-    watch(key, { channel: m.channel, room: m.room, handle: m.member, session: sid }, `${m.relay.replace(/^http/, "ws")}/c/${m.channel}/room-listen`, m.token,
+    watch(key, { channel: m.channel, room: m.room, handle: m.member, session: sid }, m.relay, `${m.relay.replace(/^http/, "ws")}/c/${m.channel}/room-listen`, m.token,
       () => loadRooms(sid).memberships.some((x) => roomKey(x) === roomKey(m)),
       () => dropMembership((x) => roomKey(x) === roomKey(m), sid),
       (n) => {
@@ -399,7 +416,7 @@ async function runDaemon(args = []) {
       hosts.set(sid, s);
       if (!(await reachable(sid, s))) continue;
       for (const [channel, b] of Object.entries(s.bindings)) {
-        const key = `c:${sid}:${channel}:${crypto.createHash("sha256").update(String(b.token)).digest("hex").slice(0, 12)}`;
+        const key = `c:${sid}:${channel}:${crypto.createHash("sha256").update(`${b.relay} ${b.token}`).digest("hex").slice(0, 12)}`;
         want.set(key, () => channelWatcher(sid, channel, key, b));
       }
       follow(sid, s);
@@ -410,7 +427,7 @@ async function runDaemon(args = []) {
     for (const m of allMemberships()) {
       const s = hosts.get(m.session);
       if (!s || !(await reachable(m.session, s))) continue;
-      const key = `r:${m.session}:${roomKey(m)}`;
+      const key = `r:${m.session}:${roomKey(m)}:${m.relay}`;
       want.set(key, () => roomWatcher(m.session, m, key));
     }
     for (const [key, w] of watchers) if (!want.has(key)) { w.stop(); watchers.delete(key); }
@@ -421,4 +438,4 @@ async function runDaemon(args = []) {
   process.exit(0);
 }
 
-module.exports = { ensureDaemon, runDaemon, running, syncFromRelay, msgItem, DAEMON };
+module.exports = { ensureDaemon, runDaemon, running, unreachable, syncFromRelay, msgItem, DAEMON };

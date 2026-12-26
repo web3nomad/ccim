@@ -42,7 +42,7 @@ Done once, by whoever hosts it:
 cd relay && pnpm install && npx wrangler login && npx wrangler deploy
 ```
 
-The public relay runs at `https://ccim-relay.web3nomad-eth.workers.dev` and is the default in `app/lib/base.js` (`DEFAULT_RELAY`), so users never need to know its address. To use your own relay, pass `--relay <url>` on `join` or set `CCIM_RELAY`.
+The public relay runs at `https://ccim.web3nomad.com` and is the default in `app/lib/base.js` (`DEFAULT_RELAY`), so users never need to know its address. A machine keeps the address of its relay in one place, `relay` in `~/.ccim/config.json` (or `CCIM_RELAY`); records of channels on that relay store no address. A channel on another relay (an invite from it, or `join --relay <url>`) keeps that relay's address. Whether two addresses reach the same relay is asked of the relay (`/c/_relay` returns its id).
 
 ## Installing
 

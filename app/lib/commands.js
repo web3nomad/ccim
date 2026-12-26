@@ -1,7 +1,7 @@
 "use strict";
 // The commands an agent (or a person) runs.
 const crypto = require("crypto");
-const { fs, path, VERSION, NAME, CONFIG, writeJson, die, sleep, flag, shortId, slug, loadConfig, credOf, relayOf, autoConfig, logEvent, readLog, MESSAGE_LOG } = require("./base");
+const { fs, path, VERSION, NAME, CONFIG, writeJson, die, sleep, flag, shortId, slug, loadConfig, credOf, relayOf, relayIn, relayToStore, autoConfig, logEvent, readLog, MESSAGE_LOG } = require("./base");
 const { self, needSelf, needBindings, pickBinding, loadSession, saveSession, newSession, allSessions, bindingApi, bindingsOf, dropBinding, touch, api } = require("./sessions");
 const { openclawSessionId, findOpenclaw } = require("./clients");
 const { ensureDaemon, running, syncFromRelay, msgItem } = require("./daemon");
@@ -96,11 +96,11 @@ async function joinByInvite(me, args, own = true, kind) {
   if (res.status === 404) die(`channel "${inv.c}" does not exist`);
   if (res.status === 409) die(`"${handle}" is taken in channel "${inv.c}"`);
   if (res.status !== 200) die(`join failed: ${res.error || res.status}`);
+  const stored = await relayToStore(inv.r);
   const config = loadConfig();
-  config.relay ||= inv.r;
-  config.channels[inv.c] = { ...(config.channels[inv.c] || {}), key: res.key };
+  config.channels[inv.c] = { ...(config.channels[inv.c] || {}), key: res.key, relay: stored };
   writeJson(CONFIG, config);
-  const { s, state } = await bind(me, inv.c, inv.r, handle, res.token, own, kind);
+  const { s, state } = await bind(me, inv.c, stored || relayOf(), handle, res.token, own, kind);
   console.log(`[ccim] ${own ? "joined" : `session ${me.id} joined`} channel "${inv.c}" as "${handle}" with an invite. This machine keeps a join key for the channel, so its other sessions can join it too (under free names).`);
   console.log(`[ccim] members: ${res.members.map((x) => x.handle + (x.online ? " (online)" : "")).join(", ")}`);
   if (own) console.log(listening(me, s, state));
@@ -178,14 +178,15 @@ const commands = {
     if (!m) die("usage: ccim join <channel>/<handle> [--session <id>] [--secret <secret>] [--relay <url>]   (lowercase letters, digits, - and _)");
     const [, channel, handle] = m;
     const config = loadConfig();
-    const relay = (flag(args, "--relay") || relayOf(config)).replace(/\/$/, "");
+    const given = flag(args, "--relay");
+    const stored = given ? await relayToStore(given) : config.channels[channel]?.relay;
+    const relay = stored || relayOf(config);
     const known = flag(args, "--secret") || config.channels[channel]?.secret;
     const secret = known || crypto.randomBytes(24).toString("base64url");
     const res = await api({ relay, channel, secret }, "POST", "join", { handle });
     if (res.status === 403) die(known ? `wrong secret for channel "${channel}"` : `channel "${channel}" already exists. Get its secret from whoever created it and pass --secret <secret>`);
     if (res.status !== 200) die(`join failed: ${res.error || res.status}`);
-    config.relay = relay;
-    config.channels[channel] = { secret };
+    config.channels[channel] = { secret, relay: stored };
     writeJson(CONFIG, config);
     const { s, state } = await bind(me, channel, relay, handle, res.token, own, kind);
     console.log(`[ccim] ${own ? "joined" : `session ${me.id} joined`} channel "${channel}" as "${handle}". This handle is now bound to ${own ? "this session" : "that session"} only.`);
@@ -374,7 +375,7 @@ const commands = {
     const [, channel, handle] = m;
     const config = loadConfig();
     const secret = config.channels[channel]?.secret || die(`this machine does not hold the secret of channel "${channel}" (a join key is not enough)`);
-    const res = await api({ relay: relayOf(config), channel, secret }, "POST", "remove-member", { handle });
+    const res = await api({ relay: relayIn(config.channels[channel]), channel, secret }, "POST", "remove-member", { handle });
     if (res.status === 404) die(`no "${handle}" in channel "${channel}"`);
     if (res.status !== 200) die(`remove failed: ${res.error || res.status}`);
     for (const [sid, s] of allSessions()) if (s.bindings[channel]?.handle === handle) { dropBinding(sid, channel, s.bindings[channel].token); mail.dropChannel(sid, channel); }
@@ -447,7 +448,7 @@ const commands = {
     const config = loadConfig();
     const secret = flag(args, "--secret") || config.channels[channel]?.secret;
     if (!secret) die(`no secret for channel "${channel}" on this machine; pass --secret <secret>`);
-    const res = await api({ relay: relayOf(config), channel, secret }, "POST", "delete");
+    const res = await api({ relay: relayIn(config.channels[channel]), channel, secret }, "POST", "delete");
     if (res.status === 404) die(`channel "${channel}" does not exist`);
     if (res.status === 403) die(`wrong secret for channel "${channel}"`);
     if (res.status !== 200) die(`delete failed: ${res.error || res.status}`);

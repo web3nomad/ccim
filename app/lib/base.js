@@ -5,7 +5,7 @@ const os = require("os");
 const path = require("path");
 
 const VERSION = require("../package.json").version;
-const DEFAULT_RELAY = "https://ccim-relay.web3nomad-eth.workers.dev";
+const DEFAULT_RELAY = "https://ccim.web3nomad.com";
 const HOME = process.env.CCIM_HOME || path.join(os.homedir(), ".ccim");
 const CONFIG = path.join(HOME, "config.json");
 // Sessions on this machine join this channel by themselves: { "channel": "<name>", "enabled": true }. No file, no auto-join.
@@ -72,7 +72,25 @@ const credOf = (config, channel) => {
   const c = config.channels[channel] || {};
   return c.secret ? { secret: c.secret } : c.key ? { key: c.key } : null;
 };
+// The relay of this machine: the address it reaches it at. Records of things on this relay (bindings, room
+// memberships, channel secrets) store no address, so changing it here moves them all; things on another relay store
+// that relay's address. `relayIn` reads where a record lives, `relayField` is what a record stores.
 const relayOf = (config = loadConfig()) => (process.env.CCIM_RELAY || config.relay || DEFAULT_RELAY).replace(/\/$/, "");
+const relayIn = (x) => x?.relay || relayOf();
+const relayField = (addr) => (!addr || addr.replace(/\/$/, "") === relayOf() ? undefined : addr.replace(/\/$/, ""));
+// Whether an address reaches this machine's relay, asked of the relays themselves: one relay can have several
+// addresses. Returns the address a record should store: none for this machine's relay, else the address.
+const relayIds = new Map();
+const relayId = (addr) => {
+  if (!relayIds.has(addr)) relayIds.set(addr, fetch(`${addr}/c/_relay`, { signal: AbortSignal.timeout(8000) }).then((r) => r.json()).then((j) => j.id || null).catch(() => null));
+  return relayIds.get(addr);
+};
+async function relayToStore(addr) {
+  addr = addr.replace(/\/$/, "");
+  if (addr === relayOf()) return undefined;
+  const [a, b] = await Promise.all([relayId(addr), relayId(relayOf())]);
+  return a && a === b ? undefined : addr;
+}
 const autoConfig = () => {
   const a = readJson(AUTOJOIN, null);
   return a?.enabled && a.channel ? a : null;
@@ -111,5 +129,5 @@ const readLog = () => {
 module.exports = {
   fs, os, path, VERSION, DEFAULT_RELAY, HOME, CONFIG, AUTOJOIN, NAME, T,
   readJson, writeJson, die, alive, sleep, flag, shortId, slug, newer,
-  loadConfig, credOf, relayOf, autoConfig, cleanEnv, logEvent, daemonLog, readLog, MESSAGE_LOG,
+  loadConfig, credOf, relayOf, relayIn, relayField, relayId, relayToStore, autoConfig, cleanEnv, logEvent, daemonLog, readLog, MESSAGE_LOG,
 };

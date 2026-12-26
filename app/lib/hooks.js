@@ -14,7 +14,7 @@ const { VERSION, readJson, newer, HOME, path } = require("./base");
 const { setSelf, loadSession, saveSession, newSession, touch, bindingsOf } = require("./sessions");
 const { adoptByName, autoJoin, describe } = require("./clients");
 const { loadRooms } = require("./rooms");
-const { ensureDaemon } = require("./daemon");
+const { ensureDaemon, unreachable } = require("./daemon");
 const { formatItems, startLine } = require("./format");
 const mail = require("./mail");
 
@@ -58,7 +58,7 @@ async function hook(args) {
     if (client === "codex") return;
     const where = bindingsOf(s).map((b) => `channel "${b.channel}" as "${b.handle}"`).join(" and ");
     const latest = readJson(path.join(HOME, "latest.json"), null)?.version;
-    if (where) console.log(startLine({ where, latest: latest && newer(latest, VERSION) ? latest : null, running: VERSION }));
+    if (where) console.log(startLine({ where, latest: latest && newer(latest, VERSION) ? latest : null, running: VERSION, unreachable: unreachable() }));
     return;
   }
 

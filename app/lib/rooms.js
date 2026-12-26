@@ -2,13 +2,13 @@
 // Rooms: discussion groups inside a channel (see relay/src/rooms.js). A session may be in several rooms, in channels
 // it has not joined itself: room memberships live in rooms/<session>.json, apart from the channel bindings. Messages
 // are recorded and only the members a message names are woken, with a notice that carries no text.
-const { fs, path, HOME, NAME, readJson, writeJson, die, flag } = require("./base");
+const { fs, path, HOME, NAME, readJson, writeJson, die, flag, relayIn, relayField, relayToStore } = require("./base");
 const { self, needSelf, needBindings, pickBinding, bindingsOf, loadSession, saveSession, newSession, touch, api } = require("./sessions");
 const { formatRoom } = require("./format");
 
 const roomsFile = (sid) => path.join(HOME, "rooms", `${sid}.json`);
-const loadRooms = (sid) => readJson(roomsFile(sid), { memberships: [] });
-const saveRooms = (sid, r) => (r.memberships.length ? writeJson(roomsFile(sid), { memberships: r.memberships }) : fs.rmSync(roomsFile(sid), { force: true }));
+const loadRooms = (sid) => ({ memberships: (readJson(roomsFile(sid), {}).memberships || []).map((m) => ({ ...m, relay: relayIn(m) })) });
+const saveRooms = (sid, r) => (r.memberships.length ? writeJson(roomsFile(sid), { memberships: r.memberships.map((m) => ({ ...m, relay: relayField(m.relay) })) }) : fs.rmSync(roomsFile(sid), { force: true }));
 const roomKey = (m) => `${m.channel}/${m.room}`;
 const roomApi = (m, method, op, body, timeout = 10000) => api({ relay: m.relay, channel: m.channel, token: m.token }, method, op, body, timeout);
 
@@ -18,7 +18,7 @@ function allMemberships() {
   const out = [];
   for (const f of fs.existsSync(dir) ? fs.readdirSync(dir) : []) {
     if (!f.endsWith(".json")) continue;
-    for (const m of readJson(path.join(dir, f), { memberships: [] }).memberships || []) out.push({ ...m, session: f.replace(/\.json$/, "") });
+    for (const m of loadRooms(f.replace(/\.json$/, "")).memberships) out.push({ ...m, session: f.replace(/\.json$/, "") });
   }
   return out;
 }
@@ -112,7 +112,7 @@ const roomCommands = {
     if (res.status === 404) die(`room "${inv.m}" was closed`);
     if (res.status === 409) die(`"${inv.n}" is already taken in room "${inv.m}"; ask for an invite under another name`);
     if (res.status !== 200) die(`join failed: ${res.error || res.status}`);
-    const m = { relay: inv.r, channel: inv.c, room: inv.m, member: inv.n, kind: "guest", token: res.token };
+    const m = { relay: (await relayToStore(inv.r)) || relayIn(null), channel: inv.c, room: inv.m, member: inv.n, kind: "guest", token: res.token };
     const ok = addMembership(m);
     console.log(`[ccim] joined room "${m.room}" as "${m.member}". You only see this room, not the rest of channel "${m.channel}". ${waking(ok)}`);
     await readRoom(m, { quiet: true });
