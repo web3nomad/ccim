@@ -326,7 +326,7 @@ test("join --session names another session on this machine: a Codex thread a scr
   assert.match(q, new RegExp(`^queue --resume --thread ${THREAD} --message \\[ccim\\] new message\\(s\\) in channel "team-a" for "fix-login"`));
   assert.ok(!q.includes("how is it going"), "only the notice goes into Codex");
   assert.match(run("bob", ["join", "team-a/nobody", "--session", "no-such-session"]).stderr, /no session "no-such-session" on this machine/);
-  // A `codex exec` run runs no plugin hooks, so ccim has no record of it: Codex's own record is enough.
+  // A thread whose hooks have not run has no record of ccim's: Codex's own record is enough.
   const EXEC = "01a28f04-0000-7000-8000-00000000c0de";
   await codexRecord(EXEC, { source: "exec" });
   assert.ok(!existsSync(join(HOME, "sessions", `${EXEC}.json`)));

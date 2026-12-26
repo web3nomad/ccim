@@ -56,8 +56,8 @@ function printReceipts(b, receipts, json) {
 // Binds a handle to this session after a successful join.
 // The session a command acts for: the one running it, or another session on this machine given with --session <id>.
 // ccim knows a session from its own record (the session's hooks write it) or, asked now, from its client's records:
-// Codex's threads, Claude Code's background sessions. Some sessions run no plugin hooks (a `codex exec` run), and
-// one that is starting right now may not be recorded yet: it gets a few seconds.
+// Codex's threads, Claude Code's background sessions. A session whose hooks have not run (Codex runs a plugin's
+// hooks only once a person approved them) has no record of ccim's yet; one that is starting gets a few seconds.
 async function target(args) {
   if (!args.includes("--session")) return { me: needSelf(), own: true };
   const id = flag(args, "--session");
