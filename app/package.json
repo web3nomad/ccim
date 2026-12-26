@@ -1,6 +1,6 @@
 {
   "name": "ccim",
-  "version": "0.9.7",
+  "version": "0.9.8",
   "private": true,
   "description": "Messages between Claude Code and Codex sessions. Installed by the ccim plugin into ~/.ccim/app.",
   "bin": { "ccim": "ccim.js" },

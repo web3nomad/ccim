@@ -55,22 +55,27 @@ function printReceipts(b, receipts, json) {
 
 // Binds a handle to this session after a successful join.
 // The session a command acts for: the one running it, or another session on this machine given with --session <id>.
-// ccim knows a session once its start hook ran; one that is starting right now gets a few seconds.
+// ccim knows a session from its own record (the session's hooks write it) or, asked now, from its client's records:
+// Codex's threads, Claude Code's background sessions. Some sessions run no plugin hooks (a `codex exec` run), and
+// one that is starting right now may not be recorded yet: it gets a few seconds.
 async function target(args) {
   if (!args.includes("--session")) return { me: needSelf(), own: true };
   const id = flag(args, "--session");
   if (!id || id.startsWith("-")) die("--session needs a session id (a Claude Code session id or a Codex thread id)");
-  for (let i = 0; i < 100; i++) {
+  const { codexThreads, claudeAgents } = require("./clients");
+  for (let i = 0; i < 50; i++) {
     const s = loadSession(id);
     if (s) return { me: { id, host: s.host }, own: false };
-    await sleep(100);
+    if (codexThreads([id]).get(id)) return { me: { id, host: "codex" }, own: false, kind: "thread" };
+    if ((claudeAgents() || []).some((a) => a.sessionId === id)) return { me: { id, host: "claude" }, own: false, kind: "background" };
+    await sleep(200);
   }
-  die(`no session "${id}" on this machine. ccim records a session when it starts (its ccim hook runs).`);
+  die(`no session "${id}" on this machine: neither ccim nor Claude Code or Codex knows it.`);
 }
 const positional = (args) => args.filter((a, i) => !a.startsWith("--") && !String(args[i - 1]).startsWith("--"));
 
-async function bind(me, channel, relay, handle, token, own = true) {
-  const s = loadSession(me.id) || newSession(me.host);
+async function bind(me, channel, relay, handle, token, own = true, kind) {
+  const s = loadSession(me.id) || { ...newSession(me.host), kind, seenAt: Date.now() };
   if (own) touch(me, s);
   const old = s.bindings[channel];
   if (old && old.handle !== handle) await api(bindingApi(old, channel), "POST", "leave").catch(() => {});
@@ -79,7 +84,7 @@ async function bind(me, channel, relay, handle, token, own = true) {
   return { s, state: wakeable(me, s) ? ensureDaemon() : false };
 }
 
-async function joinByInvite(me, args, own = true) {
+async function joinByInvite(me, args, own = true, kind) {
   let inv;
   try { inv = JSON.parse(Buffer.from(args[0], "base64url").toString("utf8")); } catch {}
   if (!inv?.r || !inv?.c || !inv?.k) die("usage: ccim join <invite> [<name>]   (the invite comes from `ccim invite`)");
@@ -95,7 +100,7 @@ async function joinByInvite(me, args, own = true) {
   config.relay ||= inv.r;
   config.channels[inv.c] = { ...(config.channels[inv.c] || {}), key: res.key };
   writeJson(CONFIG, config);
-  const { s, state } = await bind(me, inv.c, inv.r, handle, res.token, own);
+  const { s, state } = await bind(me, inv.c, inv.r, handle, res.token, own, kind);
   console.log(`[ccim] ${own ? "joined" : `session ${me.id} joined`} channel "${inv.c}" as "${handle}" with an invite. This machine keeps a join key for the channel, so its other sessions can join it too (under free names).`);
   console.log(`[ccim] members: ${res.members.map((x) => x.handle + (x.online ? " (online)" : "")).join(", ")}`);
   if (own) console.log(listening(me, s, state));
@@ -166,9 +171,9 @@ const commands = {
   },
 
   async join(args) {
-    const { me, own } = await target(args);
+    const { me, own, kind } = await target(args);
     const [first] = positional(args);
-    if (first && !first.includes("/") && first.length > 40) return joinByInvite(me, positional(args), own);
+    if (first && !first.includes("/") && first.length > 40) return joinByInvite(me, positional(args), own, kind);
     const m = (first || "").match(/^([a-z0-9][a-z0-9_-]{0,31})\/([a-z0-9][a-z0-9_-]{0,31})$/);
     if (!m) die("usage: ccim join <channel>/<handle> [--session <id>] [--secret <secret>] [--relay <url>]   (lowercase letters, digits, - and _)");
     const [, channel, handle] = m;
@@ -182,7 +187,7 @@ const commands = {
     config.relay = relay;
     config.channels[channel] = { secret };
     writeJson(CONFIG, config);
-    const { s, state } = await bind(me, channel, relay, handle, res.token, own);
+    const { s, state } = await bind(me, channel, relay, handle, res.token, own, kind);
     console.log(`[ccim] ${own ? "joined" : `session ${me.id} joined`} channel "${channel}" as "${handle}". This handle is now bound to ${own ? "this session" : "that session"} only.`);
     if (res.created) console.log(`[ccim] you created this channel. To invite someone, give them:\n  ccim join ${channel}/<their-handle> --secret ${secret} --relay ${relay}`);
     console.log(`[ccim] members: ${res.members.map((x) => x.handle + (x.online ? " (online)" : "")).join(", ")}`);

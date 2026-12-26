@@ -326,6 +326,16 @@ test("join --session names another session on this machine: a Codex thread a scr
   assert.match(q, new RegExp(`^queue --resume --thread ${THREAD} --message \\[ccim\\] new message\\(s\\) in channel "team-a" for "fix-login"`));
   assert.ok(!q.includes("how is it going"), "only the notice goes into Codex");
   assert.match(run("bob", ["join", "team-a/nobody", "--session", "no-such-session"]).stderr, /no session "no-such-session" on this machine/);
+  // A `codex exec` run runs no plugin hooks, so ccim has no record of it: Codex's own record is enough.
+  const EXEC = "01a28f04-0000-7000-8000-00000000c0de";
+  await codexRecord(EXEC, { source: "exec" });
+  assert.ok(!existsSync(join(HOME, "sessions", `${EXEC}.json`)));
+  assert.equal(run("bob", ["join", "team-a/exec-worker", "--session", EXEC]).status, 0);
+  assert.equal(state(EXEC).host, "codex");
+  assert.equal(state(EXEC).bindings["team-a"].handle, "exec-worker");
+  const n = codexCalls().filter((c) => c.startsWith("queue")).length;
+  run("bob", ["send", "team-a/exec-worker", "ping"]);
+  assert.ok(await until(() => codexCalls().filter((c) => c.startsWith(`queue --resume --thread ${EXEC}`)).length === 1 && codexCalls().filter((c) => c.startsWith("queue")).length > n), "woken through Codex");
   // An empty id never falls back to the session running the command.
   const empty = run("bob", ["join", "team-a/nobody", "--session", ""]);
   assert.match(empty.stderr, /--session needs a session id/);
