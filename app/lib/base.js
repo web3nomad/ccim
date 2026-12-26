@@ -22,12 +22,10 @@ const T = {
   SCAN_MS: env("CCIM_SCAN_MS", 2000),
   PING_MS: env("CCIM_PING_MS", 30000),
   CONNECT_MS: env("CCIM_CONNECT_MS", 20000),
-  // A Codex thread, or a stopped Claude Code background session, that ran nothing for this long is not woken
-  // (it stays a member; messages wait for it until it is opened again).
+  // A session that did nothing for this long (by ccim's own record, which its hooks keep): it is not woken (its
+  // messages wait until it runs again), a name it got by auto-join is given up, and a record of a session in no
+  // channel is forgotten.
   IDLE_MS: env("CCIM_IDLE_MS", 7 * 86400000),
-  // How often the daemon reads Claude Code's list of background sessions, and how long a respawned session gets to
-  // come up before the wake counts as failed.
-  AGENTS_MS: env("CCIM_AGENTS_MS", 30000),
   // A message this machine's session sent that is still not taken by a turn after this long: the sender is told
   // (attached to its next turn). Followed for SENT_KEEP_MS at most.
   NOTICE_MS: env("CCIM_NOTICE_MS", 180000),
@@ -38,12 +36,10 @@ const T = {
   // Messages attached to a turn that did not end within this long (it was interrupted) get the session woken again;
   // its next turn attaches them again.
   HAND_MS: env("CCIM_HAND_MS", 180000),
+  // How long a restarted Claude Code background session gets to come up before the wake counts as failed.
   RESPAWN_MS: env("CCIM_RESPAWN_MS", 60000),
-  // A session that joined only by itself and has no name of its own leaves after this long without activity.
-  PRUNE_MS: env("CCIM_PRUNE_MS", 14 * 86400000),
-  // A session that is gone (removed, ended, never saved) gives up its names once it was not seen this long.
-  GONE_MS: env("CCIM_GONE_MS", 3600000),
-  // How often the daemon looks for sessions that are gone, and for a newer ccim.
+  // How often the daemon checks its own records for sessions that ended or did nothing for IDLE_MS, and for a
+  // newer ccim.
   TIDY_MS: env("CCIM_TIDY_MS", 5 * 60000),
   UPDATE_CHECK_MS: env("CCIM_UPDATE_CHECK_MS", 6 * 3600000),
 };
@@ -86,7 +82,7 @@ const autoConfig = () => {
 function cleanEnv(extra = {}) {
   const e = { ...process.env };
   for (const k of Object.keys(e)) {
-    if (/^CLAUDE_CODE_|^CLAUDECODE$|^CODEX_(THREAD_ID|SANDBOX|COMPANION)|^CCIM_(SESSION|HOST|SPAWN)$/.test(k)) delete e[k];
+    if (/^CLAUDE_CODE_|^CLAUDECODE$|^CODEX_(THREAD_ID|SANDBOX|COMPANION)|^CCIM_(SESSION|HOST)$/.test(k)) delete e[k];
   }
   return { ...e, ...extra };
 }

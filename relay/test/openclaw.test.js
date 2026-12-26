@@ -57,7 +57,7 @@ const env = (session, extra = {}) => ({
   ...process.env,
   // OpenClaw's turn takes longer than the wake is given to be accepted, and the scan runs many times meanwhile.
   CCIM_HOME: HOME, CCIM_SERVICE: "none", CCIM_RELAY: BASE, CCIM_SCAN_MS: "300", CCIM_OPENCLAW_ACCEPT_MS: "5000", CCIM_SESSION: session,
-  CCIM_CLAUDE: "/usr/bin/false", CLAUDE_CODE_MESSAGING_SOCKET: "", CLAUDE_CODE_SESSION_ID: "", CLAUDECODE: "", CODEX_THREAD_ID: "", CODEX_SANDBOX: "", CCIM_SPAWN: "", CCIM_HOST: "",
+  CCIM_CLAUDE: "/usr/bin/false", CLAUDE_CODE_MESSAGING_SOCKET: "", CLAUDE_CODE_SESSION_ID: "", CLAUDECODE: "", CODEX_THREAD_ID: "", CODEX_SANDBOX: "", CCIM_HOST: "",
   ...extra,
 });
 const run = (session, args, extra) => spawnSync(process.execPath, [CLI, ...args], { env: env(session, extra), encoding: "utf8" });
@@ -86,7 +86,7 @@ test("a message wakes the OpenClaw session with a note that says how to read it,
   assert.equal(calls().length, 1, "one message, one wake, though the wake took seconds");
   const read = run("xd-gea-openclaw", ["inbox"]);
   assert.match(read.stdout, /SECRET PLAN: ship it/);
-  assert.match(read.stdout, /Nothing to restart/);
+  assert.match(read.stdout, /ccim delivered these messages from the sessions named above/);
   assert.match(run("xd-gea-openclaw", ["inbox"]).stdout, /no new messages/);
   assert.ok(await until(() => /read/.test(run("alice", ["track", "1"]).stdout)), run("alice", ["track", "1"]).stdout);
 });

@@ -136,7 +136,7 @@ test("a message is only recorded unless it names someone; a wake carries no text
   const read = run("bob-session", ["room", "read", "design"], { CCIM_HOST: "codex" });
   assert.match(read.stdout, /just for the record/);
   assert.match(read.stdout, /SECRET PLAN/);
-  assert.match(read.stdout, /not from your user/);
+  assert.match(read.stdout, /ccim delivered these messages from the sessions named above/);
   assert.match(run("bob-session", ["room", "read", "design"], { CCIM_HOST: "codex" }).stdout, /no new messages/);
 });
 
@@ -170,14 +170,15 @@ test("bob answers and wakes alice's Claude Code through its inbox, with the noti
   assert.ok(!posts().at(-1).includes("looks fine"));
 });
 
-test("say catches up first, and XD's words are marked as relayed", async () => {
-  const out = run("alice-session", ["room", "say", "design", "--xd", "ship it after the review"], ALICE()).stdout;
+test("say catches up first; a message is the sender's, with no other marking; unknown options are refused", async () => {
+  assert.match(run("alice-session", ["room", "say", "design", "--xd", "x"], ALICE()).stderr, /usage: ccim room say/);
+  const out = run("alice-session", ["room", "say", "design", "ship it after the review"], ALICE()).stdout;
   assert.match(out, /looks fine to me/, "unread messages are printed before sending");
   const log = JSON.parse(run("alice-session", ["room", "log", "team/design", "--json"]).stdout);
   assert.equal(log.channel, "team");
   assert.equal(log.room, "design");
   assert.equal(log.closed, false);
-  assert.equal(log.messages.at(-1).onBehalf, "XD");
+  assert.equal(log.messages.at(-1).onBehalf, undefined);
   assert.equal(log.messages.at(-1).from, "alice");
   assert.deepEqual(log.members.map((m) => [m.name, m.kind]).sort(), [["alice", "channel"], ["bob", "guest"]]);
   assert.equal(log.gapBefore, null);
@@ -196,7 +197,7 @@ test("rooms --json lists memberships on this machine without tokens", async () =
 test("pause voids wakes already issued and refuses messages; resume does not bring them back", async () => {
   const before = codexCalls().length;
   run("alice-session", ["room", "say", "design", "--wake", "bob", "one more thing"], ALICE());
-  // Within the waker's 2-second batching window, XD presses stop in Bridge.
+  // Within the waker's 2-second batching window, a local tool presses stop.
   const paused = JSON.parse(run("tool", ["room", "pause", "team/design", "--json"]).stdout);
   assert.equal(paused.paused, true);
   await sleep(4000);

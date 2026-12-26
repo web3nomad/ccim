@@ -1,7 +1,7 @@
 "use strict";
 // What Claude Code and Codex themselves record about their sessions, and how a session is woken (Claude Code, Codex,
 // OpenClaw).
-const { fs, os, path, HOME, NAME, readJson, slug, shortId, cleanEnv, credOf, loadConfig, relayOf, autoConfig } = require("./base");
+const { fs, os, path, slug, shortId, cleanEnv, credOf, loadConfig, relayOf, autoConfig } = require("./base");
 const { spawnSync } = require("child_process");
 const { allSessions, saveSession, newSession, sessionFile, bindingsOf, bindingApi, api } = require("./sessions");
 const mail = require("./mail");
@@ -53,28 +53,22 @@ function codexThreads(ids) {
   }
 }
 
-function nativeName(host, sid) {
-  if (host === "codex") return codexThreads([sid]).get(sid)?.name || undefined;
-  return (claudeAgents() || []).find((a) => a.sessionId === sid)?.name;
+// What a session's client says about it: its own name, and for Claude Code whether it is a background session
+// (`claude agents` lists it; it can be restarted) or a terminal one.
+function describe(host, sid) {
+  if (host === "codex") return { name: codexThreads([sid]).get(sid)?.name || undefined, kind: "thread" };
+  if (host !== "claude") return {};
+  const agents = claudeAgents();
+  if (!agents) return {};
+  const a = agents.find((x) => x.sessionId === sid);
+  return { name: a?.name || undefined, kind: a ? "background" : "terminal" };
 }
 
-// Codex threads that are a tool of something else, not a session of their own: subagents and one-off `codex exec` runs.
-const isHelperSource = (t) => /subagent|^exec$/.test(t?.source || "");
-
-// A Codex thread joins the auto-join channel by itself only when it is a conversation of its own: Codex saved it,
-// a person typed in it, it is not archived, and it is not a tool of something else (a subagent, a one-off
-// `codex exec`, a review a Claude Code session asked for: those carry the Claude session's id in their environment).
-function codexJoinsByItself(sid) {
-  if (process.env.CLAUDE_CODE_SESSION_ID || process.env.CLAUDECODE) return false;
-  const t = codexThreads([sid]).get(sid);
-  return !!t && !t.archived && !isHelperSource(t) && t.has_user_event !== 0;
-}
-
-// Joins the auto-join channel under the session's own name, never taking a name another session holds.
+// Joins the auto-join channel, the same for every session. The handle is the session's own name, else
+// <client>-<short id>; a handle another session holds is never taken (a suffix is tried once).
 async function autoJoin(sid, s) {
   const auto = autoConfig();
   if (!auto || s.autoOff || s.bindings[auto.channel]) return;
-  if (s.host === "codex" && !codexJoinsByItself(sid)) return;
   const config = loadConfig();
   const cred = credOf(config, auto.channel);
   if (!cred) return;
@@ -91,27 +85,11 @@ async function autoJoin(sid, s) {
   }
 }
 
-// `ccim spawn` takes the new session's name before Codex starts and leaves it in spawn/<name>.pending.json. The
-// thread's first hook (or spawn itself, whichever comes first) claims it, so the thread never joins under another name.
-function claimSpawn(sid) {
-  const name = process.env.CCIM_SPAWN;
-  if (!NAME.test(name || "")) return null;
-  const pending = path.join(HOME, "spawn", `${name}.pending.json`);
-  const claimed = `${pending}.${sid}`;
-  try { fs.renameSync(pending, claimed); } catch { return null; }
-  const p = readJson(claimed, null);
-  fs.rmSync(claimed, { force: true });
-  if (!p) return null;
-  const s = { host: "codex", name, cwd: p.cwd, inbox: null, seenAt: Date.now(), autoOff: false, bindings: { [p.channel]: { relay: p.relay, handle: name, token: p.token } } };
-  saveSession(sid, s);
-  return s;
-}
-
 // A Claude Code background session reopened under a new session id (a restart, `claude --bg --resume`) keeps its
 // name. It takes over what earlier sessions of that name held once they no longer run: their names in each channel,
 // their mail and their rooms. A name it got by itself in the meantime (auto-join with a suffix) gives way.
 async function adoptByName(sid, s) {
-  const name = nativeName("claude", sid);
+  const name = describe("claude", sid).name;
   if (!name) return s;
   const { roomsFile } = require("./rooms");
   for (const [old, o] of allSessions()) {
@@ -133,13 +111,6 @@ async function adoptByName(sid, s) {
 }
 
 // ---- Waking a session --------------------------------------------------------------------------------------------
-// Only a fixed notice goes into a session, never message text: Claude Code frames anything posted to its inbox as a
-// request from one of the user's own sessions, and Codex runs a queued message as if the user typed it. A peer's words
-// must not get that trust. The session's prompt hook then attaches the messages, marked as another agent's, or
-// stops the turn when there is nothing left to hand over. Without hooks, the notice says to run `ccim inbox`.
-const WAKE_PREFIX = "[ccim]";
-const WAKE_TEXT = (what) => `${WAKE_PREFIX} ${what}. They are attached below; if they are not, run \`ccim inbox\` to read them.`;
-
 // Claude Code sessions have an inbox socket that a local process can post to; a post starts a turn even when idle,
 // and waits until the turn running now ends.
 function postToInbox(socket, token, text) {
@@ -233,6 +204,6 @@ async function wake(s, sid, text) {
 }
 
 module.exports = {
-  claudeAgents, claudeAgentsAsync, claudeRespawn, codexThreads, nativeName, isHelperSource, codexJoinsByItself, autoJoin, claimSpawn, adoptByName,
-  WAKE_PREFIX, WAKE_TEXT, postToInbox, socketAlive, wake, bindingsOf, openclawSessionId, findOpenclaw,
+  claudeAgents, claudeAgentsAsync, claudeRespawn, codexThreads, describe, autoJoin, adoptByName,
+  postToInbox, socketAlive, wake, bindingsOf, openclawSessionId, findOpenclaw,
 };

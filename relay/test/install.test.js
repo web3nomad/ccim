@@ -47,7 +47,7 @@ const env = {
   ...process.env,
   CCIM_HOME: HOME, CCIM_SERVICE: "none", CCIM_RELAY: BASE, CCIM_CLAUDE_DIR: CLAUDE_DIR,
   CCIM_SESSION: "s1", CCIM_HOST: "plain",
-  CLAUDE_CODE_MESSAGING_SOCKET: "", CLAUDE_CODE_SESSION_ID: "", CLAUDECODE: "", CODEX_THREAD_ID: "", CODEX_SANDBOX: "", CCIM_SPAWN: "", CCIM_APP: "",
+  CLAUDE_CODE_MESSAGING_SOCKET: "", CLAUDE_CODE_SESSION_ID: "", CLAUDECODE: "", CODEX_THREAD_ID: "", CODEX_SANDBOX: "", CCIM_APP: "",
 };
 const launch = (args, extra = {}, input) => spawnSync(process.execPath, [LAUNCHER, ...args], { env: { ...env, ...extra }, encoding: "utf8", input });
 

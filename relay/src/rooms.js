@@ -15,7 +15,7 @@
 //   rm:<room>:<member>       -> { kind: "channel"|"guest", tokenHash, cursor, joinedAt }
 //   rtok:<hash>              -> { room, member }
 //   rinv:<hash>              -> { room, name, by, expires }
-//   rlog:<room>:<seq>        -> { seq, from, onBehalf, text, ts, wake }
+//   rlog:<room>:<seq>        -> { seq, from, text, ts, wake }
 //   rwake:<room>:<member>    -> { epoch, seq }   a notice not yet taken by an offline member
 //   rgone:<hash>             -> closedAt         a former member's token, so it learns the room closed (kept for the retention period)
 // Room listeners are hibernating WebSockets tagged "r:<room>:<member>" (a handle cannot contain ":").
@@ -197,7 +197,7 @@ async function snapshot(ch, name, room, member, after, limit) {
   };
 }
 
-async function say(ch, name, room, from, { text, wake, onBehalf }) {
+async function say(ch, name, room, from, { text, wake }) {
   const store = ch.ctx.storage;
   if (room.paused) return json(423, { error: "room_paused" });
   if (typeof text !== "string" || !text.trim()) return json(400, { error: "empty_text" });
@@ -213,7 +213,7 @@ async function say(ch, name, room, from, { text, wake, onBehalf }) {
 
   const seq = room.seq + 1;
   const now = Date.now();
-  const msg = { seq, from, onBehalf: onBehalf === "XD" ? "XD" : null, text, ts: now, wake: targets };
+  const msg = { seq, from, text, ts: now, wake: targets };
   const writes = { [`rlog:${name}:${pad(seq)}`]: msg, [`room:${name}`]: { ...room, seq, streak: room.streak + 1, lastAt: now } };
   // The sender has seen everything up to its own message.
   const me = await store.get(`rm:${name}:${from}`);

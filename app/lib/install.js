@@ -16,7 +16,7 @@ const ENTRY = path.join(CURRENT, "ccim.js");
 const INSTALLED = path.join(HOME, "installed.json");
 const LATEST = path.join(HOME, "latest.json");
 const STATE = path.join(HOME, "state.json");
-const LAYOUT = 3;
+const LAYOUT = 4;
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const HERE = path.join(__dirname, "..");
 const sha256 = (s) => crypto.createHash("sha256").update(s).digest("hex");
@@ -151,7 +151,8 @@ function relinkPlugins() {
 
 // ---- migrate -----------------------------------------------------------------------------------------------------
 // Homes written by ccim 0.8 and earlier: session files of older formats with copies of their bindings in bindings/,
-// read messages in read/, and waker processes of 0.6 that each session ran for itself.
+// read messages in read/, and waker processes of 0.6 that each session ran for itself. Homes of 0.9.0-0.9.5 (layout
+// 3): Claude Code session files without their kind, and the spawn/ folder of `ccim spawn`.
 async function migrate() {
   if ((readJson(STATE, {}).layout || 0) >= LAYOUT) return null;
   const { saveSession } = require("./sessions");
@@ -209,6 +210,24 @@ async function migrate() {
     if (m && /\bccim (wake|listen|room-wake)\b/.test(m[2]) && Number(m[1]) !== process.pid) { try { process.kill(Number(m[1])); w++; } catch {} }
   }
   if (w) done.push(`stopped ${w} waker(s) of ccim 0.6`);
+  // From now on the daemon decides from ccim's own records. Once, they take what the clients knew: each Claude Code
+  // session's kind (a stopped background session can still be restarted by a message), and when each Codex thread
+  // last ran (a thread whose hooks have not run since stays reachable).
+  const { loadSession, allSessions } = require("./sessions");
+  const { codexThreads } = require("./clients");
+  const sessions = allSessions();
+  const threads = codexThreads(sessions.filter(([, s]) => s.host === "codex").map(([sid]) => sid));
+  let k = 0;
+  for (const [sid, s] of sessions) {
+    const fresh = loadSession(sid);
+    if (s.host === "claude" && !s.kind && agents.size) fresh.kind = agents.has(sid) ? "background" : "terminal";
+    else if (s.host === "codex" && threads.get(sid)) fresh.seenAt = Math.max(s.seenAt || 0, (threads.get(sid).updated_at || 0) * 1000);
+    else continue;
+    saveSession(sid, fresh);
+    k++;
+  }
+  if (k) done.push(`${k} session record(s) completed from the clients' records`);
+  fs.rmSync(path.join(HOME, "spawn"), { recursive: true, force: true });
   writeJson(STATE, { layout: LAYOUT, migratedAt: Date.now() });
   return done.join(", ") || "nothing to change";
 }

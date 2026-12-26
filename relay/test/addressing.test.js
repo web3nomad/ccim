@@ -95,7 +95,6 @@ const base = {
   CLAUDECODE: "",
   CODEX_THREAD_ID: "",
   CODEX_SANDBOX: "",
-  CCIM_SPAWN: "",
   CCIM_IDLE_MS: String(20 * 86400000),
 };
 const env = (session, extra = {}) => ({ ...base, CCIM_SESSION: session, CCIM_HOST: "claude", ...extra });
@@ -147,32 +146,30 @@ test("the sender is the innermost session: Codex started from a Claude Code shel
   assert.equal(JSON.parse(r.stdout).session, "codex-inner");
 });
 
-test("auto-join: a session joins the channel by itself under its own name, never taking another's", async () => {
+test("auto-join: every session joins when it starts, the same for every client, under its own name", async () => {
   writeFileSync(join(HOME, "autojoin.json"), JSON.stringify({ channel: "team-a", enabled: true }));
   const erin = fakeInbox("erin");
   writeFileSync(AGENTS, JSON.stringify([{ sessionId: "erin-1", name: "Erin Task", state: "working", cwd: "/work/erin" }, { sessionId: "erin-2", name: "Erin Task", state: "working" }]));
   const start = hook("erin-1", "start", { CLAUDE_CODE_MESSAGING_SOCKET: `uds:${erin.path}` });
   assert.match(start.stdout, /joined to channel "team-a" as "erin-task"/);
+  assert.equal(state("erin-1").kind, "background", "Claude Code lists it");
   const erin2 = fakeInbox("erin2");
   hook("erin-2", "start", { CLAUDE_CODE_MESSAGING_SOCKET: `uds:${erin2.path}` });
   assert.equal(state("erin-2").bindings["team-a"].handle, "erin-task-rin2", "same name: the second gets a suffix");
-  // A Codex thread joins once Codex has saved it and a person typed in it (prompt), not at start. Without a usable
-  // name it gets one from its id.
+  // A Codex thread joins when it starts, like any session. Without a name of its own it gets one from its id.
   await codexRecord(V7A);
   await codexRecord(V7B);
   hook(V7A, "start", { CCIM_HOST: "codex" });
-  assert.ok(!existsSync(join(HOME, "sessions", `${V7A}.json`)), "not at start");
-  hook(V7A, "prompt", { CCIM_HOST: "codex" }, { prompt: "hello" });
   assert.equal(state(V7A).bindings["team-a"].handle, codexName(V7A));
   // The hook of a Codex thread has no thread id in its environment: the plugin's hook file says it is Codex.
-  const r = spawnSync(process.execPath, [CLI, "hook", "stop", "--client", "codex"], { env: base, input: JSON.stringify({ session_id: V7B, cwd: "/work/v7b" }), encoding: "utf8" });
+  const r = spawnSync(process.execPath, [CLI, "hook", "start", "--client", "codex"], { env: base, input: JSON.stringify({ session_id: V7B, cwd: "/work/v7b" }), encoding: "utf8" });
   assert.equal(r.status, 0, r.stderr);
   assert.equal(state(V7B).host, "codex");
   assert.equal(state(V7B).bindings["team-a"].handle, codexName(V7B), "same timestamp prefix, different name");
-  // A session in no channel and with auto-join off leaves no file behind.
+  // With auto-join off, a session is still recorded (so it can be named later), and joins nothing.
   writeFileSync(join(HOME, "autojoin.json"), JSON.stringify({ channel: "team-a", enabled: false }));
   hook("frank", "start", {});
-  assert.ok(!existsSync(join(HOME, "sessions", "frank.json")));
+  assert.deepEqual(state("frank").bindings, {});
   writeFileSync(join(HOME, "autojoin.json"), JSON.stringify({ channel: "team-a", enabled: true }));
   // Messages by name reach it through the daemon.
   run("bob", ["send", "team-a/erin-task", "welcome"]);
@@ -180,19 +177,16 @@ test("auto-join: a session joins the channel by itself under its own name, never
   assert.match(run("erin-1", ["inbox"]).stdout, /welcome/);
 });
 
-test("Codex threads that are not a conversation of their own do not join by themselves", async () => {
+test("no client gets exceptions: a review thread, a codex exec run and a subagent join like any other session", async () => {
   const cases = {
-    "01a28f01-4501-75b3-bffd-9ff6a6404d17": [{}, { CLAUDE_CODE_SESSION_ID: "the-claude-session-that-asked-for-a-review" }], // a review for Claude Code
-    "01a28f02-0000-7000-8000-00000000ee01": [null, {}], // never saved by Codex (ephemeral)
-    "01a28f02-0000-7000-8000-00000000ee02": [{ source: "exec" }, {}], // a one-off codex exec run
-    "01a28f02-0000-7000-8000-00000000ee03": [{ source: '{"subagent":{"other":"guardian"}}' }, {}], // a subagent
-    "01a28f02-0000-7000-8000-00000000ee04": [{ has_user_event: 0 }, {}], // nobody typed in it
-    "01a28f02-0000-7000-8000-00000000ee05": [{ archived: 1 }, {}], // archived
+    "01a28f01-4501-75b3-bffd-9ff6a6404d17": [{}, { CLAUDE_CODE_SESSION_ID: "the-claude-session-that-asked-for-a-review" }],
+    "01a28f02-0000-7000-8000-00000000ee02": [{ source: "exec" }, {}],
+    "01a28f02-0000-7000-8000-00000000ee03": [{ source: '{"subagent":{"other":"guardian"}}' }, {}],
   };
   for (const [id, [record, extra]] of Object.entries(cases)) {
-    if (record) await codexRecord(id, record);
-    for (const ev of ["start", "prompt", "stop"]) hook(id, ev, { CCIM_HOST: "codex", ...extra }, { prompt: "hi" });
-    assert.ok(!existsSync(join(HOME, "sessions", `${id}.json`)), `${id}: no binding, no file`);
+    await codexRecord(id, record);
+    hook(id, "start", { CCIM_HOST: "codex", ...extra });
+    assert.equal(state(id).bindings["team-a"].handle, codexName(id), id);
   }
 });
 
@@ -316,41 +310,35 @@ test("a binding changed in the session file gets its own connection, even when t
   run(ERIN9, ["inbox"]);
 });
 
-test("spawn codex: the session has its name from the start and gets messages through codex queue --resume", async () => {
-  writeFileSync(join(HOME, "config.json"), JSON.stringify({ ...JSON.parse(readFileSync(join(HOME, "config.json"), "utf8")), managers: ["bob"] }));
-  const out = run("bob", ["spawn", "codex", "fix-login", "--cwd", work, "fix the login bug"]);
+test("join --session names another session on this machine: a Codex thread a script started", async () => {
+  // `codex exec` starts the thread; its start hook records it (and auto-join gives it a name from its id).
+  hook(THREAD, "start", { CCIM_HOST: "codex" });
+  const out = run("bob", ["join", "team-a/fix-login", "--session", THREAD]);
   assert.equal(out.status, 0, out.stderr);
-  assert.match(out.stdout, new RegExp(`started Codex session "fix-login" \\(thread ${THREAD}\\)`));
-  assert.match(out.stdout, /reports to "bob"/);
-  const exec = readFileSync(CODEX_LOG, "utf8");
-  assert.match(exec, /fix the login bug/);
-  assert.match(exec, /Your ccim name is "fix-login" in channel "team-a"/);
-  assert.match(exec, /report to "bob"/);
-  assert.match(exec, /"bob" speak for your user/);
+  assert.match(out.stdout, new RegExp(`session ${THREAD} joined channel "team-a" as "fix-login"`));
   assert.equal(state(THREAD).bindings["team-a"].handle, "fix-login");
   assert.equal(state(THREAD).host, "codex");
-  // The thread's own first hook finds its state already there and does not join again under another name.
-  hook(THREAD, "start", { CCIM_HOST: "codex", CCIM_SPAWN: "fix-login" });
-  assert.deepEqual(Object.keys(state(THREAD).bindings), ["team-a"]);
-  assert.match(run("bob", ["spawn", "codex", "fix-login", "--cwd", work, "again"]).stderr, /"fix-login" is taken/);
-
+  assert.equal(state("bob").bindings["team-a"].handle, "bob", "the session that ran it keeps its own name");
   const before = codexCalls().filter((c) => c.startsWith("queue")).length;
   run("bob", ["send", "team-a/fix-login", "how is it going?"]);
   assert.ok(await until(() => codexCalls().filter((c) => c.startsWith("queue")).length > before), "codex queued");
   const q = codexCalls().filter((c) => c.startsWith("queue")).at(-1);
   assert.match(q, new RegExp(`^queue --resume --thread ${THREAD} --message \\[ccim\\] new message\\(s\\) in channel "team-a" for "fix-login"`));
   assert.ok(!q.includes("how is it going"), "only the notice goes into Codex");
+  assert.match(run("bob", ["join", "team-a/nobody", "--session", "no-such-session"]).stderr, /no session "no-such-session" on this machine/);
 });
 
-test("spawn: if the thread's hook runs first, it claims the name itself", async () => {
-  // Simulate the order: the pending name exists, the thread's SessionStart arrives before spawn reads the thread id.
-  mkdirSync(join(HOME, "spawn"), { recursive: true });
-  const config = JSON.parse(readFileSync(join(HOME, "config.json"), "utf8"));
-  const joined = await fetch(`${BASE}/c/team-a/join`, { method: "POST", headers: { "content-type": "application/json", "x-ccim-secret": config.channels["team-a"].secret }, body: JSON.stringify({ handle: "early-bird", ifAbsent: true }) }).then((r) => r.json());
-  writeFileSync(join(HOME, "spawn", "early-bird.pending.json"), JSON.stringify({ relay: BASE, channel: "team-a", token: joined.token, cwd: work, at: Date.now() }));
-  hook("thread-early", "start", { CCIM_HOST: "codex", CCIM_SPAWN: "early-bird" });
-  assert.equal(state("thread-early").bindings["team-a"].handle, "early-bird");
-  assert.ok(!existsSync(join(HOME, "spawn", "early-bird.pending.json")));
+test("join --session works the same for a running Claude Code session, in another channel", async () => {
+  const hank = fakeInbox("hank");
+  hook("hank-1", "start", { CLAUDE_CODE_MESSAGING_SOCKET: `uds:${hank.path}` });
+  assert.equal(run("bob", ["join", "team-b/hank", "--session", "hank-1"]).status, 0);
+  assert.equal(state("hank-1").bindings["team-b"].handle, "hank");
+  assert.equal(state("hank-1").inbox.socket, `uds:${hank.path}`, "its own inbox stays");
+  run("bob", ["send", "team-b/hank", "hello hank"]);
+  assert.ok(await until(() => hank.posts.length === 1), "woken");
+  assert.match(run("hank-1", ["inbox"]).stdout, /hello hank/);
+  assert.equal(run("bob", ["leave", "team-b", "--session", "hank-1"]).status, 0);
+  assert.equal(state("hank-1").bindings["team-b"], undefined);
 });
 
 test("a Codex thread in focus mode is woken once when its turn ends, never in a loop", async () => {
@@ -370,42 +358,47 @@ test("a Codex thread in focus mode is woken once when its turn ends, never in a 
   run(THREAD, ["focus", "off"], { CCIM_HOST: "codex" });
 });
 
-test("sessions that are gone give up their names; ones joined by hand stay unless the session was removed", async () => {
+test("sessions that are gone give up their names: the daemon from ccim's own records, ccim tidy from the clients'", async () => {
   const day = 86400000;
   const age = (sid, ms, extra = {}) => writeFileSync(join(HOME, "sessions", `${sid}.json`), JSON.stringify({ ...state(sid), seenAt: Date.now() - ms, inbox: null, ...extra }));
   const gone = (sid) => !existsSync(join(HOME, "sessions", `${sid}.json`));
 
-  // An archived Codex thread: at once.
+  // The daemon, by itself: a Claude Code terminal session that ended (its end hook) ...
+  const ivy = fakeInbox("ivy");
+  hook("1b1b1b1b-0000-4000-8000-00000000b1b1", "start", { CLAUDE_CODE_MESSAGING_SOCKET: `uds:${ivy.path}` });
+  assert.equal(state("1b1b1b1b-0000-4000-8000-00000000b1b1").kind, "terminal", "Claude Code does not list it");
+  hook("1b1b1b1b-0000-4000-8000-00000000b1b1", "end");
+  // ... and a name got by auto-join, after IDLE_MS without activity.
+  const REVIEW = "01a28f01-4501-75b3-bffd-9ff6a6404d17";
+  age(REVIEW, 21 * day);
+  assert.ok(await until(() => gone("1b1b1b1b-0000-4000-8000-00000000b1b1") && gone(REVIEW), 10000), "ended, idle: gone");
+
+  // From the clients' records, when ccim tidy runs: an archived Codex thread, one Codex does not have, a Claude Code
+  // session that is not listed and does not run.
   await codexRecord(V7B, { archived: 1 });
-  // A Codex thread Codex never saved, auto-joined, unseen for 2 days (written as an earlier ccim would have).
   const EPH = "01a28f03-0000-7000-8000-00000000eeee";
   const j = await fetch(`${BASE}/c/team-a/join`, { method: "POST", headers: { "content-type": "application/json", "x-ccim-secret": SECRET_A }, body: JSON.stringify({ handle: "codex-0000eeee", ifAbsent: true }) }).then((r) => r.json());
-  writeFileSync(join(HOME, "sessions", `${EPH}.json`), JSON.stringify({ v: 2, host: "codex", seenAt: Date.now() - 2 * day, bindings: { "team-a": { relay: BASE, handle: "codex-0000eeee", token: j.token, auto: true } } }));
-  // A named Claude Code background session that was removed (no longer listed), joined by hand.
+  writeFileSync(join(HOME, "sessions", `${EPH}.json`), JSON.stringify({ v: 3, host: "codex", seenAt: Date.now(), bindings: { "team-a": { relay: BASE, handle: "codex-0000eeee", token: j.token } } }));
   writeFileSync(AGENTS, JSON.stringify(JSON.parse(readFileSync(AGENTS, "utf8")).filter((a) => a.sessionId !== ERIN9)));
   const erinName = state(ERIN9).bindings["team-a"].handle;
-  age(ERIN9, 2 * day);
-  const GINA = "9a9a9a9a-0000-4000-8000-00000000a1a1";
-  // A Claude Code session that is gone but was seen 10 minutes ago: kept for now (it may be coming back).
-  const g = await fetch(`${BASE}/c/team-a/join`, { method: "POST", headers: { "content-type": "application/json", "x-ccim-secret": SECRET_A }, body: JSON.stringify({ handle: "gina", ifAbsent: true }) }).then((r) => r.json());
-  writeFileSync(join(HOME, "sessions", `${GINA}.json`), JSON.stringify({ v: 2, host: "claude", name: "Gina", seenAt: Date.now() - 600000, inbox: null, bindings: { "team-a": { relay: BASE, handle: "gina", token: g.token } } }));
-  // carol joined by hand, has no name, not listed: kept.
-  age("carol", 30 * day);
-
-  assert.ok(await until(() => gone(V7B) && gone(EPH) && gone(ERIN9), 10000), "archived, never saved, removed: gone");
-  assert.match(run("bob", ["send", `team-a/${codexName(V7B)}`, "x"]).stderr, /no "codex-/);
-  assert.match(run("bob", ["send", `team-a/${erinName}`, "x"]).stderr, new RegExp(`no "${erinName}"`), "the name is free again");
-  assert.ok(!gone(GINA), "seen recently: kept");
-  assert.ok(!gone("carol"), "joined by hand: kept");
-  assert.ok(!gone(V7A), "a live Codex thread: kept");
-
+  age(ERIN9, 0);
+  await sleep(1500);
+  assert.ok(!gone(V7B) && !gone(EPH) && !gone(ERIN9), "the daemon does not read the clients' records");
   // If Claude Code's list cannot be read, nothing is decided from it.
   writeFileSync(FAKE_CLAUDE, "#!/bin/sh\nexit 1\n");
-  age(GINA, 2 * day);
-  await sleep(2000);
-  assert.ok(!gone(GINA), "list unreadable: kept");
+  run("bob", ["tidy"]);
+  assert.ok(!gone(ERIN9), "list unreadable: kept");
+  assert.ok(gone(V7B) && gone(EPH), "Codex's records: archived, unknown: gone");
   writeFileSync(FAKE_CLAUDE, `#!/bin/sh\ncat "${AGENTS}"\n`);
-  assert.ok(await until(() => gone(GINA), 10000), "list readable again: gone");
+  assert.match(run("bob", ["tidy"]).stdout, /Claude Code session removed or ended/);
+  assert.ok(gone(ERIN9), "removed: gone");
+  assert.match(run("bob", ["send", `team-a/${codexName(V7B)}`, "x"]).stderr, /no "codex-/);
+  assert.match(run("bob", ["send", `team-a/${erinName}`, "x"]).stderr, new RegExp(`no "${erinName}"`), "the name is free again");
+  // An id a person picked (not a client's), joined by hand, and a live Codex thread: kept.
+  age("carol", 30 * day);
+  run("bob", ["tidy"]);
+  assert.ok(!gone("carol"));
+  assert.ok(!gone(V7A));
 });
 
 test("whoever holds the secret can remove a member nobody holds any more", async () => {

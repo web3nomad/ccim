@@ -94,7 +94,7 @@ const base = {
   CLAUDECODE: "",
   CODEX_THREAD_ID: "",
   CODEX_SANDBOX: "",
-  CCIM_SPAWN: "",
+ 
 };
 const env = (session, extra = {}) => ({ ...base, CCIM_SESSION: session, CCIM_HOST: "claude", ...extra });
 const run = (session, args, extra) => spawnSync(process.execPath, [CLI, ...args], { env: env(session, extra), encoding: "utf8" });

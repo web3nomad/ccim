@@ -85,9 +85,9 @@ after(() => {
 
 const env = (session, extra = {}) => ({
   ...process.env,
-  CCIM_HOME: HOME, CCIM_SERVICE: "none", CCIM_RELAY: BASE, CCIM_SCAN_MS: "300", CCIM_AGENTS_MS: "300", CCIM_RESPAWN_MS: "15000",
+  CCIM_HOME: HOME, CCIM_SERVICE: "none", CCIM_RELAY: BASE, CCIM_SCAN_MS: "300", CCIM_TIDY_MS: "500", CCIM_RESPAWN_MS: "15000",
   CCIM_RETRY_MS: "500,500,500", CCIM_SESSION: session, CCIM_HOST: "claude", CCIM_CLAUDE: FAKE,
-  CLAUDE_CODE_MESSAGING_SOCKET: "", CLAUDE_CODE_MESSAGING_TOKEN: "", CLAUDE_CODE_SESSION_ID: "", CLAUDECODE: "", CODEX_THREAD_ID: "", CODEX_SANDBOX: "", CCIM_SPAWN: "",
+  CLAUDE_CODE_MESSAGING_SOCKET: "", CLAUDE_CODE_MESSAGING_TOKEN: "", CLAUDE_CODE_SESSION_ID: "", CLAUDECODE: "", CODEX_THREAD_ID: "", CODEX_SANDBOX: "",
   ...extra,
 });
 const run = (session, args, extra, input) => spawnSync(process.execPath, [CLI, ...args], { env: env(session, extra), encoding: "utf8", input });
@@ -95,12 +95,15 @@ const hook = (session, event, body = {}, extra) => run(session, ["hook", event, 
 const pending = (session) => { try { return readdirSync(join(HOME, "mail", session, "new")).length; } catch { return 0; } };
 const sessionFile = (session) => join(HOME, "sessions", `${session}.json`);
 
-// A Claude Code session joins while it runs (with an inbox), then stops: its end hook clears the inbox.
+// A Claude Code session starts (its start hook records it and what Claude Code says it is), joins while it runs,
+// then stops: its end hook clears the inbox.
 async function joinThenStop(session, handle) {
   const sock = join(work, `${handle}-first.sock`);
   const srv = createServer(() => {}).listen(sock);
   await new Promise((r) => srv.on("listening", r));
-  const j = run(session, ["join", `team/${handle}`, "--secret", SECRET], { CLAUDE_CODE_MESSAGING_SOCKET: `uds:${sock}`, CLAUDE_CODE_MESSAGING_TOKEN: "t" });
+  const inbox = { CLAUDE_CODE_MESSAGING_SOCKET: `uds:${sock}`, CLAUDE_CODE_MESSAGING_TOKEN: "t" };
+  assert.equal(hook(session, "start", {}, inbox).status, 0);
+  const j = run(session, ["join", `team/${handle}`, "--secret", SECRET], inbox);
   assert.equal(j.status, 0, j.stderr);
   await new Promise((r) => srv.close(r));
   assert.equal(hook(session, "end").status, 0);
@@ -141,13 +144,16 @@ test("a session that is running again is woken there, never restarted", async ()
   assert.deepEqual(lines(RESPAWNS), ["c0c0c0c0"], "no second restart");
 });
 
-test("a removed session and a long-idle one are not restarted; their messages wait", async () => {
-  assert.equal(run("bob", ["send", "dave", "for dave"]).status, 0);
+test("a terminal session that ended gives up its name; a long-idle background one is not restarted and its messages wait", async () => {
+  // Dave is not a background session (Claude Code does not list him): his end hook ended him for good.
+  assert.equal(JSON.parse(readFileSync(sessionFile(CAROL), "utf8")).kind, "background");
+  assert.ok(await until(() => !existsSync(sessionFile(DAVE))), "dave's record and names are gone");
+  assert.match(run("bob", ["send", "dave", "for dave"]).stderr, /no "dave" in channel "team"/);
   assert.equal(run("bob", ["send", "erin", "for erin"]).status, 0);
   await sleep(4000);
   assert.deepEqual(lines(RESPAWNS), ["c0c0c0c0"]);
   assert.equal(lines(POSTS).length, 2);
-  assert.equal(pending(DAVE) + pending(ERIN), 0, "not received here: they wait on the relay");
+  assert.equal(pending(ERIN), 0, "not received here: it waits on the relay");
   // Erin opened again by a person: the message is there.
   const inbox = run(ERIN, ["inbox"]);
   assert.match(inbox.stdout, /for erin/);
@@ -165,4 +171,11 @@ test("when the restart fails, the wake is retried and the reason logged", async 
   assert.equal(run("bob", ["send", "carol", "are you there"]).status, 0);
   assert.ok(await until(() => lines(RESPAWNS).length >= 3), `retried: ${lines(RESPAWNS)}`);
   assert.match(readFileSync(join(HOME, "log", "daemon.jsonl"), "utf8"), /"ev":"wake-failed".*claude respawn failed: no background session c0c0c0c0/);
+});
+
+test("a background session removed from Claude Code gives up its names when a message comes", async () => {
+  writeFileSync(AGENTS, JSON.stringify(agents().filter((x) => x.sessionId !== CAROL)));
+  assert.equal(run("bob", ["send", "carol", "still there?"]).status, 0);
+  assert.ok(await until(() => !existsSync(sessionFile(CAROL))), "carol's record is gone");
+  assert.match(run("bob", ["send", "carol", "x"]).stderr, /no "carol" in channel "team"/);
 });

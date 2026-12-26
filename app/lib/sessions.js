@@ -51,9 +51,13 @@ function self() {
 const setSelf = (me) => (selfCache = me);
 
 // ---- Session state -----------------------------------------------------------------------------------------------
-// sessions/<id>.json, one per agent session this machine knows:
-//   { v: 3, host, name, cwd, inbox: { socket, token } | null, openclaw: { bin, agent, key } (an OpenClaw session),
-//     seenAt, autoOff, bindings: { <channel>: { relay, handle, token, auto } } }
+// sessions/<id>.json, one per agent session this machine has seen (its start hook writes it, whether or not it is in
+// a channel):
+//   { v: 3, host, kind, name, cwd, inbox: { socket, token } | null, openclaw: { bin, agent, key } (an OpenClaw
+//     session), seenAt, endedAt, autoOff, bindings: { <channel>: { relay, handle, token, auto } } }
+// endedAt: a Claude Code terminal session ended (its end hook); the daemon then gives up its names.
+// kind: what the client says the session is; for Claude Code "background" (listed by `claude agents`, restartable)
+// or "terminal". name: the session's own name in its client, if it has one.
 
 const sessionFile = (sid) => path.join(HOME, "sessions", `${sid}.json`);
 
@@ -61,11 +65,11 @@ function loadSession(sid) {
   if (!sid) return null;
   const raw = readJson(sessionFile(sid), null);
   if (!raw) return null;
-  return { host: raw.host, name: raw.name, cwd: raw.cwd, inbox: raw.inbox || null, openclaw: raw.openclaw || undefined, seenAt: raw.seenAt || 0, autoOff: !!raw.autoOff, bindings: { ...(raw.bindings || {}) } };
+  return { host: raw.host, kind: raw.kind, name: raw.name, cwd: raw.cwd, inbox: raw.inbox || null, openclaw: raw.openclaw || undefined, seenAt: raw.seenAt || 0, endedAt: raw.endedAt || undefined, autoOff: !!raw.autoOff, bindings: { ...(raw.bindings || {}) } };
 }
 
 function saveSession(sid, s) {
-  writeJson(sessionFile(sid), { v: 3, host: s.host, name: s.name, cwd: s.cwd, inbox: s.inbox || null, openclaw: s.openclaw || undefined, seenAt: s.seenAt || 0, autoOff: s.autoOff || undefined, bindings: s.bindings });
+  writeJson(sessionFile(sid), { v: 3, host: s.host, kind: s.kind || undefined, name: s.name, cwd: s.cwd, inbox: s.inbox || null, openclaw: s.openclaw || undefined, seenAt: s.seenAt || 0, endedAt: s.endedAt || undefined, autoOff: s.autoOff || undefined, bindings: s.bindings });
 }
 
 const newSession = (host) => ({ host, inbox: null, seenAt: 0, autoOff: false, bindings: {} });

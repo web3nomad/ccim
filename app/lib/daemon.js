@@ -10,7 +10,8 @@ const crypto = require("crypto");
 const { spawn } = require("child_process");
 const { fs, path, HOME, VERSION, T, readJson, writeJson, alive, sleep, newer, logEvent, daemonLog, cleanEnv } = require("./base");
 const { allSessions, loadSession, saveSession, bindingApi, bindingsOf, api } = require("./sessions");
-const { codexThreads, claudeAgentsAsync, claudeRespawn, socketAlive, postToInbox, wake, WAKE_TEXT } = require("./clients");
+const { claudeAgentsAsync, claudeRespawn, socketAlive, postToInbox, wake } = require("./clients");
+const { wakeNote } = require("./format");
 const { allMemberships, loadRooms, roomKey, roomApi, dropMembership } = require("./rooms");
 const mail = require("./mail");
 
@@ -135,19 +136,12 @@ async function runDaemon(args = []) {
   const waking = new Set(); // sessions a wake is being handed to right now (an OpenClaw wake takes seconds)
   const seen = new Map(); // `${session}:turn|human` -> marker time handled
 
-  // When a session was last active. For a Codex thread, Codex's own record counts too: it is kept whether or not
-  // ccim's hooks run (Codex runs them only once it trusts this plugin).
-  let threads = new Map();
-  // Claude Code's background sessions by session id, as `claude agents` lists them (refreshed every AGENTS_MS).
-  let agents = new Map();
-  let agentsAt = 0;
-  const lastActive = (sid, s) => Math.max(s.seenAt || 0, s.host === "codex" ? (threads.get(sid)?.updated_at || 0) * 1000 : 0);
-  // A Claude Code background session that is not running but still listed (stopped or finished, not removed) is
-  // restarted in place when a message comes, like a Codex thread nobody has open.
-  const respawnable = (sid, s) => {
-    const a = s.host === "claude" && agents.get(sid);
-    return !!a && !a.pid && Date.now() - lastActive(sid, s) < T.IDLE_MS;
-  };
+  // Whether a session can be woken comes from ccim's own record of it (its hooks write it); the clients' records are
+  // read only when a wake needs them. A session that did nothing for IDLE_MS is not woken: its messages wait.
+  const active = (s) => Date.now() - (s.seenAt || 0) < T.IDLE_MS;
+  // A Claude Code background session whose inbox is gone (stopped or finished) is restarted in place when a message
+  // comes, like a Codex thread nobody has open.
+  const respawnable = (s) => s.host === "claude" && s.kind === "background" && active(s);
   const inboxAlive = async (sock) => {
     if (!sock) return false;
     const c = sockets.get(sock);
@@ -157,21 +151,25 @@ async function runDaemon(args = []) {
     return ok;
   };
   const reachable = async (sid, s) => {
-    if (s.host === "codex") return !threads.get(sid)?.archived && Date.now() - lastActive(sid, s) < T.IDLE_MS;
+    if (s.host === "codex") return active(s);
     if (s.host === "openclaw") return !!s.openclaw;
-    return (await inboxAlive(s.inbox?.socket)) || respawnable(sid, s);
+    return (await inboxAlive(s.inbox?.socket)) || respawnable(s);
   };
 
   // Restarts the session (`claude respawn`: same id, no copy), waits for its start hook to record the new inbox, then
   // wakes it there. Claude Code's list is read again first: a session that is running is never restarted.
   const respawnWake = async (sid, s, text) => {
     const now = await claudeAgentsAsync();
-    const a = now?.find((x) => x.sessionId === sid);
-    if (!a) return { state: "failed", reason: "Claude Code's list of background sessions could not be read" };
+    if (!now) return { state: "failed", reason: "Claude Code's list of background sessions could not be read" };
+    const a = now.find((x) => x.sessionId === sid);
+    if (!a) {
+      // Removed (`claude rm`): its names go.
+      await require("./tidy").retireSession(sid, "Claude Code session removed");
+      return { state: "failed", reason: "the session was removed from Claude Code" };
+    }
     if (!a.pid) {
       const r = await claudeRespawn(a.id);
       if (!r.ok) return { state: "failed", reason: r.reason };
-      agents.set(sid, { ...a, pid: "respawned" });
       daemonLog({ ev: "respawn", session: sid, id: a.id });
     }
     const old = a.pid ? null : s.inbox?.socket;
@@ -212,13 +210,9 @@ async function runDaemon(args = []) {
     }
     if (!fresh.length || !(await reachable(sid, s))) return;
     const msgs = fresh.filter((x) => x.kind === "msg");
-    const what = [
-      ...[...new Set(msgs.map((x) => x.channel))].map((c) => `new message(s) in channel "${c}" for "${msgs.find((x) => x.channel === c).handle}"`),
-      ...fresh.filter((x) => x.kind === "room").map((x) => `you were called in room "${x.room}" (channel "${x.channel}")`),
-    ].join("; ");
     // OpenClaw has no hook that attaches the messages: the note says how to read them.
-    const text = s.host === "openclaw" ? `[ccim] ${what}. Read them with: CCIM_SESSION=${sid} ${s.openclaw?.cli || "ccim"} inbox` : WAKE_TEXT(what);
-    const r = s.host === "claude" && !(await socketAlive(s.inbox?.socket)) && respawnable(sid, s) ? await respawnWake(sid, s, text) : await wake(s, sid, text);
+    const text = wakeNote(fresh, { readWith: s.host === "openclaw" ? `CCIM_SESSION=${sid} ${s.openclaw?.cli || "ccim"} inbox` : undefined });
+    const r = s.host === "claude" && !(await socketAlive(s.inbox?.socket)) && respawnable(s) ? await respawnWake(sid, s, text) : await wake(s, sid, text);
     if (r.state === "failed") daemonLog({ ev: "wake-failed", session: sid, try: tries + 1, reason: r.reason });
     if (r.state === "failed" && tries < T.RETRY_MS.length) {
       timers.set(sid, setTimeout(() => { timers.delete(sid); doWake(sid, tries + 1).catch(() => {}); }, T.RETRY_MS[tries]));
@@ -384,7 +378,7 @@ async function runDaemon(args = []) {
     if (readJson(DAEMON, null)?.pid !== process.pid) break;
     if (Date.now() - tidied > T.TIDY_MS) {
       tidied = Date.now();
-      await require("./tidy").tidy(false).catch(() => {});
+      await require("./tidy").tidyOwn().catch(() => {});
       for (const sid of mail.sessionsWithMail()) { try { mail.prune(sid); } catch {} }
     }
     if (Date.now() - sentAt > T.SENT_POLL_MS) {
@@ -398,15 +392,10 @@ async function runDaemon(args = []) {
     const want = new Map();
     const hosts = new Map();
     const sessions = allSessions();
-    threads = codexThreads(sessions.filter(([, s]) => s.host === "codex").map(([sid]) => sid));
-    if (Date.now() - agentsAt > T.AGENTS_MS && sessions.some(([, s]) => s.host === "claude")) {
-      agentsAt = Date.now();
-      const list = await claudeAgentsAsync();
-      if (list) agents = new Map(list.map((a) => [a.sessionId, a]));
-    }
     for (const [sid, s] of sessions) {
       await housekeeping(sid, s).catch(() => {});
-      if (s.host !== "codex" && !(s.host === "openclaw" && s.openclaw) && !s.inbox?.socket && !respawnable(sid, s)) continue;
+      if (!Object.keys(s.bindings).length && !loadRooms(sid).memberships.length) continue;
+      if (s.host !== "codex" && !(s.host === "openclaw" && s.openclaw) && !s.inbox?.socket && !respawnable(s)) continue;
       hosts.set(sid, s);
       if (!(await reachable(sid, s))) continue;
       for (const [channel, b] of Object.entries(s.bindings)) {
